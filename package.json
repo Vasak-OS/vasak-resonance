@@ -1,7 +1,7 @@
 {
   "name": "vasak-resonance",
   "private": true,
-  "version": "0.12.6",
+  "version": "0.12.7",
   "sideEffects": false,
   "type": "module",
   "scripts": {
@@ -15,33 +15,33 @@
     "format": "bunx --bun biome format --write ."
   },
   "dependencies": {
-    "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/api": "^2.12.2",
-    "@tauri-apps/plugin-clipboard-manager": "^2.4.1",
-    "@tauri-apps/plugin-store": "^2.5.0",
-    "@vasakgroup/plugin-config-manager": "^2.13.0",
-    "@vasakgroup/plugin-vicons": "^2.2.2",
-    "@vasakgroup/plugin-vsk-contextual-menu": "^2.0.3",
-    "@vasakgroup/plugin-vsk-journal": "^2.0.1",
-    "@vasakgroup/tauri-plugin-i18n": "^2.3.1",
-    "@vasakgroup/vue-libvasak": "^2.23.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/api": "~2.12.5",
+    "@tauri-apps/plugin-clipboard-manager": "^2.5.0",
+    "@tauri-apps/plugin-store": "^2.5.1",
+    "@vasakgroup/plugin-config-manager": "^2.13.1",
+    "@vasakgroup/plugin-vicons": "^2.2.3",
+    "@vasakgroup/plugin-vsk-contextual-menu": "^2.0.4",
+    "@vasakgroup/plugin-vsk-journal": "^2.0.2",
+    "@vasakgroup/tauri-plugin-i18n": "^2.3.2",
+    "@vasakgroup/vue-libvasak": "^2.24.0",
     "pinia": "^3.0.4",
-    "vue": "^3.5.43",
-    "vue-router": "^5.4.0",
+    "vue": "^3.5.47",
+    "vue-router": "^5.6.1",
     "vue-virtual-scroller": "^2.0.1"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.15",
+    "@biomejs/biome": "^2.6.10",
     "@happy-dom/global-registrator": "^20.14.6",
-    "@tauri-apps/cli": "^2.12.1",
-    "@types/node": "^26.6.4",
-    "@vitejs/plugin-vue": "^6.0.9",
-    "@vue/test-utils": "^2.5.1",
+    "@tauri-apps/cli": "~2.12.6",
+    "@types/node": "^26.6.11",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "@vue/test-utils": "^2.6.0",
     "happy-dom": "^20.14.6",
-    "tailwindcss": "^4.3.3",
+    "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
-    "vite": "^8.3.4",
-    "vue-tsc": "^3.3.12"
+    "vite": "^8.4.2",
+    "vue-tsc": "^3.4.1"
   },
   "vasak": {
     "bibliotecasAtrasadas": {
@@ -51,7 +51,12 @@
       "gtk (Rust)": "La 0.19 no se puede: Tauri 2 (tao y wry) está en gtk 0.18, y el mini reproductor le pasa a gtk-layer-shell la `gtk::ApplicationWindow` de Tauri. Dos gtk-rs en el mismo proceso no comparten tipos. Sube cuando suba Tauri.",
       "reqwest (Rust)": "La 0.13 renombra la característica `rustls-tls` y, con `rustls`, trae aws-lc-rs como proveedor: un crate en C que pide cmake al compilar y suma una pila criptográfica nueva al lado de ring, que ya está. Sin proveedor (`rustls-no-provider`) hay que instalar ring a mano al arrancar. Va en su propio PR, con la receta y el CI mirados.",
       "lofty (Rust)": "La 0.25 cambia la API de las imágenes (`Picture::new_unchecked` ya no existe) y de las etiquetas: seis errores en la lectura de metadatos, que hay que volver a verificar contra archivos reales. Va en su propio PR.",
-      "rodio (Rust)": "La 0.22 reescribe la salida de audio (`OutputStream`, `OutputStreamHandle` y `Sink` cambian) y el trait `Source` (`current_frame_len` pasa a `current_span_len`, y cambian `channels` y `sample_rate`). Es el motor de reproducción y el fundido: lo que hay que verificar es escuchando, no lo dice ninguna prueba. Va en su propio PR."
+      "rodio (Rust)": "La 0.22 reescribe la salida de audio (`OutputStream`, `OutputStreamHandle` y `Sink` cambian) y el trait `Source` (`current_frame_len` pasa a `current_span_len`, y cambian `channels` y `sample_rate`). Es el motor de reproducción y el fundido: lo que hay que verificar es escuchando, no lo dice ninguna prueba. Va en su propio PR.",
+      "@tauri-apps/api": "La 2.13 va con el crate tauri 2.13, que todavía no resuelve: tauri-plugin y tauri-build fijan tauri-utils ~2.10, y el CLI de Tauri corta la compilación si el paquete de npm y el crate no coinciden en major.minor. Se saca cuando salgan los plugins y tauri-build compatibles con tauri 2.13 (cargo update -p tauri --precise 2.13.0 resuelve sin conflicto).",
+      "@tauri-apps/cli": "Va junto con @tauri-apps/api y el crate tauri: la 2.13 espera tauri 2.13. Misma condición de salida."
     }
+  },
+  "overrides": {
+    "@tauri-apps/api": "~2.12.5"
   }
 }
