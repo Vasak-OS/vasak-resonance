@@ -339,7 +339,7 @@ const onSeconds = (seconds: number) => {
 						<TextInput
 							:id="id"
 							v-model="serverUser"
-							autocomplete="username"
+							v-bind="{ autocomplete: 'username' }"
 							:spellcheck="false"
 							:disabled="serverBusy"
 						/>
@@ -347,7 +347,12 @@ const onSeconds = (seconds: number) => {
 				</FormGroup>
 				<FormGroup :label="t('settings.serverPassword')" variant="eyebrow">
 					<template #default="{ id }">
-						<PasswordField :id="id" v-model="serverPassword" autocomplete="current-password" :disabled="serverBusy" />
+						<PasswordField
+							:id="id"
+							v-model="serverPassword"
+							v-bind="{ autocomplete: 'current-password' }"
+							:disabled="serverBusy"
+						/>
 					</template>
 				</FormGroup>
 				<div class="flex justify-end">

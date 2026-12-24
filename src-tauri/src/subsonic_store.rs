@@ -81,37 +81,82 @@ pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> 
     let db_path = get_database_path()?;
     let db = open_database(&db_path)?;
 
-    // Si había otro servidor configurado, se le borra la contraseña del llavero
-    // antes de escribir el nuevo: la entrada se distingue por la dirección, así
-    // que cambiar de servidor dejaría la contraseña anterior huérfana ahí para
-    // siempre. Un fallo al borrarla no frena el alta del servidor nuevo.
     let anterior = get_setting(&db, CLAVE_URL).unwrap_or_default();
+
+    // El servidor nuevo se escribe **del todo** antes de tocar lo viejo: primero
+    // la contraseña en el llavero, después la dirección y el usuario en una sola
+    // transacción. Si se borrara la contraseña vieja primero (como antes) y algo
+    // fallara después, el servidor anterior quedaría configurado pero sin su
+    // contraseña, y sin forma de recuperarla.
+    guardar_password(&conn.base_url, password)?;
+
+    // Las dos claves van juntas o no van (una sola transacción): así nunca queda
+    // la dirección nueva con el usuario viejo (o al revés) si la segunda escritura
+    // falla.
+    let escribir = || -> Result<(), String> {
+        db.execute_batch("BEGIN")
+            .map_err(|e| format!("No se pudo abrir la transacción: {e}"))?;
+        let escritura = set_setting(&db, CLAVE_URL, &conn.base_url)
+            .and_then(|()| set_setting(&db, CLAVE_USUARIO, &conn.username));
+        if let Err(e) = escritura {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        db.execute_batch("COMMIT")
+            .map_err(|e| format!("No se pudo confirmar la configuración: {e}"))
+    };
+    if let Err(e) = escribir() {
+        // Si la base no se pudo escribir y el servidor es nuevo, se deshace la
+        // contraseña que acabamos de poner: sin esto quedaría una entrada en el
+        // llavero para una dirección que nunca se guardó, y `forget` no la
+        // encontraría. Con la misma dirección no se toca: `connected_client`
+        // sigue usando la contraseña que ya había.
+        if anterior != conn.base_url {
+            let _ = borrar_password(&conn.base_url);
+        }
+        return Err(e);
+    }
+
+    // Recién con el servidor nuevo ya completo se borra la entrada vieja del
+    // llavero, si cambió la dirección: la entrada se distingue por la dirección,
+    // así que de otro modo quedaría huérfana para siempre. Que el borrado falle
+    // no rompe nada —la conexión nueva ya funciona—, por eso no se propaga.
     if !anterior.trim().is_empty() && anterior != conn.base_url {
         let _ = borrar_password(&anterior);
     }
-
-    guardar_password(&conn.base_url, password)?;
-    set_setting(&db, CLAVE_URL, &conn.base_url)?;
-    set_setting(&db, CLAVE_USUARIO, &conn.username)?;
     Ok(())
 }
 
 /// Olvida el servidor: borra la contraseña del llavero y vacía la configuración.
 pub fn forget() -> Result<(), String> {
-    // Primero la configuración, para saber de qué entrada del llavero borrar la
-    // contraseña. Si no hay nada guardado, no hay nada que olvidar.
-    let url = {
-        let db_path = get_database_path()?;
-        let db = open_database(&db_path)?;
-        let url = get_setting(&db, CLAVE_URL).unwrap_or_default();
-        set_setting(&db, CLAVE_URL, "")?;
+    let db_path = get_database_path()?;
+    let db = open_database(&db_path)?;
+    let url = get_setting(&db, CLAVE_URL).unwrap_or_default();
+    if url.trim().is_empty() {
+        // Sin dirección no hay entrada de llavero que borrar, pero igual se vacía
+        // el usuario: podría haber quedado uno suelto de un estado a medio escribir,
+        // y dejarlo sería guardar un dato sin su servidor.
         set_setting(&db, CLAVE_USUARIO, "")?;
-        url
-    };
-
-    if !url.trim().is_empty() {
-        borrar_password(&url)?;
+        return Ok(());
     }
+
+    // Primero el llavero, con la dirección todavía guardada; recién después se
+    // vacía la configuración. Al revés —vaciar y después borrar—, si el borrado
+    // fallara, un reintento ya no sabría de qué entrada borrar la contraseña y
+    // quedaría huérfana. Propagar el error con la dirección intacta deja que el
+    // reintento la encuentre. Un borrado sobre una entrada inexistente es `Ok`.
+    borrar_password(&url)?;
+
+    db.execute_batch("BEGIN")
+        .map_err(|e| format!("No se pudo abrir la transacción: {e}"))?;
+    let limpieza =
+        set_setting(&db, CLAVE_URL, "").and_then(|()| set_setting(&db, CLAVE_USUARIO, ""));
+    if let Err(e) = limpieza {
+        let _ = db.execute_batch("ROLLBACK");
+        return Err(e);
+    }
+    db.execute_batch("COMMIT")
+        .map_err(|e| format!("No se pudo confirmar el borrado de la configuración: {e}"))?;
     Ok(())
 }
 

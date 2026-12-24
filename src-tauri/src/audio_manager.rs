@@ -501,6 +501,12 @@ struct AudioManager {
     /// Set only for radio; a live stream cannot be sought and pausing it has to
     /// tear the connection down rather than accumulate stale audio.
     stream_url: Option<String>,
+    /// Una pista remota (Subsonic) es finita: pausa, reanuda y termina como un
+    /// archivo local —el sink frena a ffmpeg por contrapresión y conserva la
+    /// posición—, así que no lleva `stream_url`. Lo único que no se puede es
+    /// avanzar/retroceder sobre una tubería, y para eso está esta bandera: marca
+    /// la reproducción remota para que `seek` la rechace. Ver `play_remote_blocking`.
+    is_remote_stream: bool,
     /// Shared rather than owned: this is handed to every progress tick, and it
     /// carries the base64 cover. See `PlaybackProgressEvent::now_playing`.
     current_metadata: Option<Arc<NowPlayingMetadata>>,
@@ -534,6 +540,7 @@ impl AudioManager {
             ultimo_motivo: None,
             current_path: None,
             stream_url: None,
+            is_remote_stream: false,
             current_metadata: None,
             cover_cache_by_path: HashMap::new(),
             dominant_color_cache_by_path: HashMap::new(),
@@ -580,6 +587,7 @@ impl AudioManager {
         self.current = Some(playback);
         self.current_path = Some(canonical_path);
         self.stream_url = None;
+        self.is_remote_stream = false;
         self.current_metadata = metadata.map(Arc::new);
         self.trim_caches();
         self.current_duration = Some(Duration::from_secs(total_dur));
@@ -741,6 +749,15 @@ impl AudioManager {
         [
             "-v",
             "quiet",
+            // Tope por lectura/escritura de red (en microsegundos): si el
+            // servidor manda las cabeceras y después deja de mandar audio,
+            // ffmpeg abortaría la lectura en vez de quedarse esperando el
+            // socket. Sin esto, `read_wav_header` bloquearía el hilo de audio y
+            // el loop no podría atender ni `Stop` ni otro `Play`. Va antes de
+            // `-i` porque es una opción de entrada. Cubre también la radio y la
+            // reanudación, que comparten estos argumentos.
+            "-rw_timeout",
+            "15000000",
             "-i",
             url,
             "-f",
@@ -764,6 +781,7 @@ impl AudioManager {
         // loaded.
         self.current_path = Some(PathBuf::from(url));
         self.stream_url = Some(url.to_string());
+        self.is_remote_stream = false;
         self.current_metadata = Some(Arc::new(NowPlayingMetadata {
             title: station_name.to_string(),
             artist: "Radio Stream".to_string(),
@@ -795,12 +813,16 @@ impl AudioManager {
 
         let playback = self.spawn_playback(&Self::stream_ffmpeg_args(&track.url), self.volume)?;
         self.current = Some(playback);
-        // La identidad pública como `path`, la URL firmada sólo en `stream_url`:
-        // `current_path` se publica (evento de progreso, MPRIS) y `stream_url`
-        // no —se usa para ffmpeg y para volver a reproducir al reanudar—. Así el
-        // token no cruza a la ventana ni al bus. Ver [`RemotePlayback`].
+        // La identidad pública va en `current_path` (se publica: progreso, MPRIS).
+        // La URL firmada ya cumplió al lanzar ffmpeg y **no se guarda**: así el
+        // token no cruza a la ventana ni al bus, ni queda en la memoria del
+        // reproductor. Una pista remota es finita, así que pausa, reanuda y
+        // termina por el sink como un archivo local —no como la radio—: de ahí
+        // `stream_url = None` y la bandera `is_remote_stream` (que sólo frena el
+        // `seek`, imposible sobre una tubería). Ver [`RemotePlayback`].
         self.current_path = Some(PathBuf::from(&track.public_id));
-        self.stream_url = Some(track.url.clone());
+        self.stream_url = None;
+        self.is_remote_stream = true;
         self.current_metadata = Some(Arc::new(track.now_playing()));
         // Una duración de cero se trata como desconocida, igual que en la radio:
         // la barra corre sin fin en vez de quedar trabada en el cero.
@@ -931,6 +953,7 @@ impl AudioManager {
         self.next_track = None;
         self.current_path = None;
         self.stream_url = None;
+        self.is_remote_stream = false;
         self.current_metadata = None;
         self.current_duration = None;
         self.started_at = None;
@@ -942,6 +965,14 @@ impl AudioManager {
     fn seek(&mut self, second: u64) -> Result<(), String> {
         if self.stream_url.is_some() {
             return Err("No se puede avanzar ni retroceder en una radio en vivo".to_string());
+        }
+        if self.is_remote_stream {
+            // Una pista remota llega por una tubería de ffmpeg y su `current_path`
+            // es la identidad pública, no una ruta ni la URL firmada: no hay de
+            // dónde re-pedir desde un offset. Avanzar/retroceder queda pendiente.
+            return Err(
+                "Todavía no se puede avanzar ni retroceder en una pista remota".to_string(),
+            );
         }
 
         // Streaming: re-spawn ffmpeg from the target offset (fast input seek).
@@ -1028,7 +1059,14 @@ impl AudioManager {
     /// outgoing one keeps playing but is no longer what the player considers to
     /// be on. That is what keeps a manual skip during the overlap unambiguous.
     fn maybe_start_fade(&mut self) -> Option<Arc<NowPlayingMetadata>> {
-        if self.fade.is_some() || self.is_paused || self.stream_url.is_some() {
+        // Ni radio (`stream_url`) ni pista remota (`is_remote_stream`) arrancan un
+        // encadenado: el reloj del cruce es de pared, y sobre una pista remota que
+        // depende de la red el final estimado puede no coincidir con el audio real.
+        if self.fade.is_some()
+            || self.is_paused
+            || self.stream_url.is_some()
+            || self.is_remote_stream
+        {
             return None;
         }
         if self.crossfade.is_zero() {
@@ -1489,6 +1527,19 @@ mod tests {
     fn linear_gains(t: f32) -> (f32, f32) {
         let t = t.clamp(0.0, 1.0);
         (1.0 - t, t)
+    }
+
+    #[test]
+    fn el_stream_de_ffmpeg_lleva_rw_timeout_antes_de_la_entrada() {
+        let args = AudioManager::stream_ffmpeg_args("http://nas/stream");
+        let timeout = args
+            .iter()
+            .position(|a| a == "-rw_timeout")
+            .expect("falta -rw_timeout");
+        assert_eq!(args[timeout + 1], "15000000");
+        let entrada = args.iter().position(|a| a == "-i").expect("falta -i");
+        assert!(timeout < entrada, "-rw_timeout tiene que ir antes de -i");
+        assert_eq!(args[entrada + 1], "http://nas/stream");
     }
 
     #[test]

@@ -169,7 +169,7 @@ impl Connection {
         if username.is_empty() {
             return Err("Falta el nombre de usuario.".to_string());
         }
-        if username.chars().any(|c| c.is_control()) {
+        if username.chars().any(char::is_control) {
             return Err("El nombre de usuario tiene caracteres que no van.".to_string());
         }
         Ok(Self {
@@ -195,6 +195,24 @@ pub fn normalizar_base(base_url: &str) -> Result<String, String> {
     if parseada.host_str().is_none_or(str::is_empty) {
         return Err("La dirección del servidor no tiene host.".to_string());
     }
+    // Sin usuario ni contraseña embebidos en la dirección (`http://user:pass@…`):
+    // `save_connection` guardaría esa dirección tal cual en la base y `status` se
+    // la devolvería a la ventana, saltándose la regla de que el secreto sólo vive
+    // en el llavero. El usuario va por su campo; la contraseña, por el llavero.
+    if !parseada.username().is_empty() || parseada.password().is_some() {
+        return Err(
+            "La dirección no puede llevar usuario ni contraseña; el usuario va en su campo \
+             y la contraseña se guarda aparte."
+                .to_string(),
+        );
+    }
+    // Ni consulta ni fragmento (`?…`, `#…`): la base se devuelve tal cual y se le
+    // pega `/rest/<endpoint>.view?…`, así que un `?` en la base rompería la ruta.
+    // Además la base entra en el `public_id` que ve la ventana y MPRIS, y no tiene
+    // por qué cargar nada de eso.
+    if parseada.query().is_some() || parseada.fragment().is_some() {
+        return Err("La dirección no puede llevar parámetros (`?`) ni ancla (`#`).".to_string());
+    }
 
     Ok(recortada.trim_end_matches('/').to_string())
 }
@@ -218,7 +236,9 @@ pub fn generar_sal() -> Result<String, String> {
 /// El token de Subsonic: `md5(contraseña + sal)` en hexadecimal.
 pub fn token(password: &str, salt: &str) -> String {
     use md5::{Digest, Md5};
-    let mut hasher = Md5::new();
+    // NOSONAR: el protocolo Subsonic exige md5(contraseña + sal) para el token
+    // de autenticación; no es una elección de seguridad y no hay alternativa.
+    let mut hasher = Md5::new(); // NOSONAR
     hasher.update(password.as_bytes());
     hasher.update(salt.as_bytes());
     a_hexadecimal(&hasher.finalize())
@@ -483,6 +503,11 @@ impl SubsonicClient {
         let http = reqwest::blocking::Client::builder()
             .user_agent(concat!("vasak-resonance/", env!("CARGO_PKG_VERSION")))
             .timeout(TIMEOUT)
+            // Sin `Referer` automático: en un redirect a otro origen, reqwest le
+            // saca el userinfo y el fragmento a la URL previa pero **deja la
+            // consulta**, así que el `u`/`t`/`s` firmado viajaría al nuevo origen
+            // en la cabecera. Apagarlo corta esa fuga.
+            .referer(false)
             .build()
             .map_err(|error| format!("No se pudo preparar el cliente HTTP: {error}"))?;
         Ok(Self {
@@ -565,6 +590,14 @@ impl SubsonicClient {
             &[("id", id)],
         ))
     }
+
+    /// Un identificador **sin secreto** de esta conexión, para distinguir una
+    /// pista de otra que tenga el mismo id en otro servidor. Es la dirección del
+    /// servidor —ya visible en la ventana, no lleva token ni contraseña—, no la
+    /// URL firmada. Ver `public_id` en `subsonic_play_song`.
+    pub fn fuente_id(&self) -> &str {
+        &self.conn.base_url
+    }
 }
 
 #[cfg(test)]
@@ -619,6 +652,79 @@ mod pruebas {
                 "tendría que rechazar {mala:?}"
             );
         }
+    }
+
+    #[test]
+    fn la_base_rechaza_usuario_y_contrasena_embebidos() {
+        for mala in [
+            "http://user:pass@nas:4533",
+            "http://user@nas",
+            "https://:pass@nas",
+        ] {
+            assert!(
+                normalizar_base(mala).is_err(),
+                "tendría que rechazar {mala:?}"
+            );
+            assert!(
+                Connection::new(mala, "ana").is_err(),
+                "Connection::new tendría que rechazar {mala:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn la_base_rechaza_consulta_y_fragmento() {
+        for mala in [
+            "http://nas:4533?x=1",
+            "http://nas:4533/#frag",
+            "http://nas:4533/?u=ana",
+        ] {
+            assert!(
+                normalizar_base(mala).is_err(),
+                "tendría que rechazar {mala:?}"
+            );
+            assert!(
+                Connection::new(mala, "ana").is_err(),
+                "Connection::new tendría que rechazar {mala:?}"
+            );
+        }
+        assert_eq!(
+            normalizar_base("http://nas:4533").unwrap(),
+            "http://nas:4533"
+        );
+    }
+
+    #[test]
+    fn la_base_sin_userinfo_sigue_siendo_valida() {
+        assert_eq!(
+            normalizar_base("http://nas:4533").unwrap(),
+            "http://nas:4533"
+        );
+        assert_eq!(
+            normalizar_base("https://nas.local").unwrap(),
+            "https://nas.local"
+        );
+        assert_eq!(
+            Connection::new("http://nas:4533", "ana").unwrap().base_url,
+            "http://nas:4533"
+        );
+    }
+
+    #[test]
+    fn la_fuente_id_es_la_base_y_distingue_servidores() {
+        let a = SubsonicClient::new(
+            Connection::new("http://nas-a:4533", "ana").unwrap(),
+            Zeroizing::new("x".to_string()),
+        )
+        .unwrap();
+        let b = SubsonicClient::new(
+            Connection::new("http://nas-b:4533", "ana").unwrap(),
+            Zeroizing::new("x".to_string()),
+        )
+        .unwrap();
+        assert_eq!(a.fuente_id(), "http://nas-a:4533");
+        assert_eq!(b.fuente_id(), "http://nas-b:4533");
+        assert_ne!(a.fuente_id(), b.fuente_id());
     }
 
     #[test]
@@ -1122,5 +1228,216 @@ mod pruebas {
         let cuerpo =
             r#"{"subsonic-response":{"status":"failed","error":{"code":40,"message":"x"}}}"#;
         assert!(parse_search(cuerpo).is_err());
+    }
+
+    // ── Bordes de la limpieza y del sobre ───────────────────────────────────
+
+    #[test]
+    fn el_error_60_habla_de_la_cuenta_de_prueba() {
+        assert!(describir_error(Some(60), "").contains("prueba"));
+    }
+
+    #[test]
+    fn el_error_con_mensaje_en_blanco_no_agrega_parentesis() {
+        assert_eq!(
+            describir_error(Some(50), "   \n "),
+            "El usuario no tiene permiso para esto."
+        );
+    }
+
+    #[test]
+    fn el_sobre_failed_sin_codigo_ni_mensaje_da_el_generico() {
+        let cuerpo = r#"{"subsonic-response":{"status":"failed"}}"#;
+        assert_eq!(
+            abrir_sobre(cuerpo).unwrap_err(),
+            "El servidor devolvió un error."
+        );
+    }
+
+    #[test]
+    fn el_sobre_failed_pasa_codigo_y_mensaje_a_la_traduccion() {
+        let cuerpo =
+            r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"no hay"}}}"#;
+        let error = abrir_sobre(cuerpo).unwrap_err();
+        assert!(error.contains("no encontró"), "{error}");
+        assert!(error.ends_with("(no hay)"), "{error}");
+    }
+
+    #[test]
+    fn el_sobre_con_status_que_no_es_texto_no_cuenta_como_ok() {
+        let cuerpo = r#"{"subsonic-response":{"status":1}}"#;
+        assert!(abrir_sobre(cuerpo).is_err());
+    }
+
+    #[test]
+    fn limpiar_saca_controles_y_respeta_el_tope() {
+        assert_eq!(limpiar("  a\u{0}b\u{1b}c\r\n ", 10), "abc");
+        assert_eq!(limpiar("abcdef", 3), "abc");
+        assert_eq!(limpiar("ñandú", 3), "ñan");
+        assert_eq!(limpiar("\u{7}\u{8}", 10), "");
+    }
+
+    #[test]
+    fn limpiar_opcional_devuelve_none_si_queda_vacio() {
+        assert_eq!(limpiar_opcional(None, MAX_ID), None);
+        assert_eq!(limpiar_opcional(Some("  \u{7} ".to_string()), MAX_ID), None);
+        assert_eq!(
+            limpiar_opcional(Some(" c1 ".to_string()), MAX_ID),
+            Some("c1".to_string())
+        );
+    }
+
+    #[test]
+    fn limpiar_opcional_recorta_al_tope() {
+        let largo = "z".repeat(MAX_ID + 50);
+        let limpio = limpiar_opcional(Some(largo), MAX_ID).unwrap();
+        assert_eq!(limpio.chars().count(), MAX_ID);
+    }
+
+    #[test]
+    fn cadena_en_devuelve_vacio_si_falta_o_no_es_texto() {
+        let valor = serde_json::json!({"a": "  hola\n", "n": 5});
+        assert_eq!(cadena_en(&valor, "a", MAX_TEXTO), "hola");
+        assert_eq!(cadena_en(&valor, "n", MAX_TEXTO), "");
+        assert_eq!(cadena_en(&valor, "no_esta", MAX_TEXTO), "");
+        assert_eq!(cadena_en(&valor, "a", 2), "ho");
+    }
+
+    #[test]
+    fn album_desde_rechaza_lo_que_no_es_un_objeto_de_album() {
+        assert!(album_desde(&serde_json::json!("texto")).is_none());
+        assert!(album_desde(&serde_json::json!({"name": "sin id"})).is_none());
+        assert!(album_desde(&serde_json::json!({"id": 7, "name": "id numérico"})).is_none());
+    }
+
+    #[test]
+    fn album_desde_rechaza_un_id_que_queda_vacio_tras_limpiar() {
+        assert!(album_desde(&serde_json::json!({"id": " \u{7} ", "name": "x"})).is_none());
+    }
+
+    #[test]
+    fn album_desde_recorta_id_nombre_y_artista_a_sus_topes() {
+        let crudo = serde_json::json!({
+            "id": "i".repeat(MAX_ID + 10),
+            "name": "n".repeat(MAX_TEXTO + 10),
+            "artist": "a".repeat(MAX_TEXTO + 10),
+            "coverArt": "c".repeat(MAX_ID + 10),
+        });
+        let album = album_desde(&crudo).unwrap();
+        assert_eq!(album.id.chars().count(), MAX_ID);
+        assert_eq!(album.name.chars().count(), MAX_TEXTO);
+        assert_eq!(album.artist.chars().count(), MAX_TEXTO);
+        assert_eq!(album.cover_art.unwrap().chars().count(), MAX_ID);
+    }
+
+    #[test]
+    fn album_desde_deja_la_portada_en_none_si_viene_en_blanco() {
+        let album =
+            album_desde(&serde_json::json!({"id": "a", "name": "x", "coverArt": "  "})).unwrap();
+        assert_eq!(album.cover_art, None);
+    }
+
+    #[test]
+    fn cancion_desde_rechaza_lo_que_no_es_una_pista() {
+        assert!(cancion_desde(&serde_json::json!(null)).is_none());
+        assert!(cancion_desde(&serde_json::json!({"id": "1"})).is_none());
+        assert!(cancion_desde(&serde_json::json!({"id": "1", "title": " \u{7} "})).is_none());
+        assert!(cancion_desde(&serde_json::json!({"id": "\n", "title": "T"})).is_none());
+    }
+
+    #[test]
+    fn cancion_desde_recorta_todos_los_textos_a_sus_topes() {
+        let crudo = serde_json::json!({
+            "id": "i".repeat(MAX_ID + 10),
+            "title": "t".repeat(MAX_TEXTO + 10),
+            "artist": "a".repeat(MAX_TEXTO + 10),
+            "album": "b".repeat(MAX_TEXTO + 10),
+            "albumArtist": "c".repeat(MAX_TEXTO + 10),
+            "coverArt": "k".repeat(MAX_ID + 10),
+        });
+        let cancion = cancion_desde(&crudo).unwrap();
+        assert_eq!(cancion.id.chars().count(), MAX_ID);
+        assert_eq!(cancion.title.chars().count(), MAX_TEXTO);
+        assert_eq!(cancion.artist.chars().count(), MAX_TEXTO);
+        assert_eq!(cancion.album.chars().count(), MAX_TEXTO);
+        assert_eq!(cancion.album_artist.chars().count(), MAX_TEXTO);
+        assert_eq!(cancion.cover_art.unwrap().chars().count(), MAX_ID);
+    }
+
+    #[test]
+    fn albumes_y_canciones_desde_algo_que_no_es_arreglo_dan_lista_vacia() {
+        assert!(albumes_desde(serde_json::json!({"id": "a"})).is_empty());
+        assert!(albumes_desde(serde_json::json!("x")).is_empty());
+        assert!(canciones_desde(serde_json::json!({"id": "a", "title": "t"})).is_empty());
+        assert!(canciones_desde(serde_json::Value::Null).is_empty());
+    }
+
+    // ── Rutas de error y de forma inesperada de los parse_* ─────────────────
+
+    #[test]
+    fn el_ping_con_cuerpo_ilegible_o_sin_sobre_falla() {
+        assert!(parse_ping("no es json").is_err());
+        assert!(parse_ping(r#"{"otra":"cosa"}"#).is_err());
+    }
+
+    #[test]
+    fn el_ping_recorta_tipo_y_version_largos() {
+        let largo = "v".repeat(MAX_TEXTO + 50);
+        let cuerpo = format!(
+            r#"{{"subsonic-response":{{"status":"ok","type":"{largo}","serverVersion":"{largo}"}}}}"#
+        );
+        let info = parse_ping(&cuerpo).unwrap();
+        assert_eq!(info.tipo.chars().count(), MAX_TEXTO);
+        assert_eq!(info.server_version.chars().count(), MAX_TEXTO);
+    }
+
+    #[test]
+    fn la_lista_de_albumes_con_album_que_no_es_arreglo_viene_vacia() {
+        let cuerpo = r#"{"subsonic-response":{"status":"ok","albumList2":{"album":{"id":"a"}}}}"#;
+        assert!(parse_album_list(cuerpo).unwrap().is_empty());
+    }
+
+    #[test]
+    fn la_lista_de_albumes_con_cuerpo_ilegible_falla() {
+        assert!(parse_album_list("").is_err());
+        assert!(parse_album_list(r#"{"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn el_album_con_cuerpo_ilegible_falla() {
+        assert!(parse_album("<html>").is_err());
+    }
+
+    #[test]
+    fn el_album_con_pistas_que_no_son_arreglo_devuelve_pistas_vacias() {
+        let cuerpo = r#"{"subsonic-response":{"status":"ok","album":{"id":"a","name":"A","song":{"id":"s","title":"T"}}}}"#;
+        let (album, pistas) = parse_album(cuerpo).unwrap();
+        assert_eq!(album.id, "a");
+        assert!(pistas.is_empty());
+    }
+
+    #[test]
+    fn la_busqueda_con_cuerpo_ilegible_o_sin_sobre_falla() {
+        assert!(parse_search("{").is_err());
+        assert!(parse_search(r#"{"otra":"cosa"}"#).is_err());
+    }
+
+    #[test]
+    fn la_busqueda_con_solo_albumes_deja_las_pistas_vacias() {
+        let cuerpo = r#"{"subsonic-response":{"status":"ok","searchResult3":{"album":[{"id":"a","name":"A"}]}}}"#;
+        let resultados = parse_search(cuerpo).unwrap();
+        assert_eq!(resultados.albums.len(), 1);
+        assert!(resultados.songs.is_empty());
+    }
+
+    #[test]
+    fn la_busqueda_descarta_entradas_invalidas_de_ambas_listas() {
+        let cuerpo = r#"{"subsonic-response":{"status":"ok","searchResult3":{
+            "album":[{"name":"sin id"},{"id":"a","name":"A"}],
+            "song":[{"id":"s"},{"id":"s2","title":"T"}]}}}"#;
+        let resultados = parse_search(cuerpo).unwrap();
+        assert_eq!(resultados.albums.len(), 1);
+        assert_eq!(resultados.songs.len(), 1);
+        assert_eq!(resultados.songs[0].id, "s2");
     }
 }

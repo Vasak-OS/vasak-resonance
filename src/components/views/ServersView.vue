@@ -43,6 +43,8 @@ const SEARCH_DEBOUNCE_MS = 300;
 const checking = ref(true);
 const configured = ref(false);
 const loading = ref(false);
+/** La búsqueda (y su espera de debounce) tiene su indicador, separado del de los álbumes. */
+const searchLoading = ref(false);
 const loadingMore = ref(false);
 const error = ref('');
 
@@ -103,20 +105,37 @@ const goToSettings = () => {
 	void router.push({ name: 'settings' });
 };
 
+/**
+ * Generación de la colección de álbumes: sube cada vez que arranca una nueva
+ * (otro orden, recarga). Las respuestas de lista y de paginación de una
+ * generación anterior se descartan.
+ */
+let albumsGen = 0;
+
 async function loadAlbums() {
+	const gen = ++albumsGen;
 	loading.value = true;
+	loadingMore.value = false;
 	error.value = '';
 	try {
 		const page = await getSubsonicAlbums(order.value, 0);
+		if (gen !== albumsGen) {
+			return;
+		}
 		albums.value = page;
 		hasMore.value = page.length >= PAGE_SIZE;
 	} catch (err) {
+		if (gen !== albumsGen) {
+			return;
+		}
 		albums.value = [];
 		hasMore.value = false;
 		error.value = errorMessage('servers.loadError', err);
 		console.error('Subsonic albums error:', err);
 	} finally {
-		loading.value = false;
+		if (gen === albumsGen) {
+			loading.value = false;
+		}
 	}
 }
 
@@ -124,15 +143,23 @@ async function loadMore() {
 	if (loadingMore.value || !hasMore.value) {
 		return;
 	}
+	const gen = albumsGen;
 	loadingMore.value = true;
 	try {
 		const page = await getSubsonicAlbums(order.value, albums.value.length);
+		if (gen !== albumsGen) {
+			return;
+		}
 		albums.value = [...albums.value, ...page];
 		hasMore.value = page.length >= PAGE_SIZE;
 	} catch (err) {
-		error.value = errorMessage('servers.loadError', err);
+		if (gen === albumsGen) {
+			error.value = errorMessage('servers.loadError', err);
+		}
 	} finally {
-		loadingMore.value = false;
+		if (gen === albumsGen) {
+			loadingMore.value = false;
+		}
 	}
 }
 
@@ -147,7 +174,7 @@ let searchSeq = 0;
 
 async function runSearch(query: string) {
 	const seq = ++searchSeq;
-	loading.value = true;
+	searchLoading.value = true;
 	error.value = '';
 	try {
 		const found = await searchSubsonic(query);
@@ -161,7 +188,7 @@ async function runSearch(query: string) {
 		}
 	} finally {
 		if (seq === searchSeq) {
-			loading.value = false;
+			searchLoading.value = false;
 		}
 	}
 }
@@ -171,12 +198,16 @@ watch(searchQuery, (value) => {
 		clearTimeout(searchTimer);
 	}
 	const query = value.trim();
+	// Invalida de inmediato la búsqueda en vuelo: su respuesta ya no es de esta consulta.
+	searchSeq++;
+	results.value = null;
+	error.value = '';
 	if (!query) {
-		searchSeq++;
-		results.value = null;
-		error.value = '';
+		searchLoading.value = false;
 		return;
 	}
+	// Durante la espera del debounce se muestra el indicador, no resultados viejos ni «sin resultados».
+	searchLoading.value = true;
 	searchTimer = setTimeout(() => void runSearch(query), SEARCH_DEBOUNCE_MS);
 });
 
@@ -274,9 +305,13 @@ onBeforeUnmount(() => {
 				<li
 					v-for="song in openAlbum.songs"
 					:key="song.id"
-					class="flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-corner-m border border-transparent px-2 py-1 transition-colors duration-200 ease-ui hover:bg-ui-hover"
+					class="flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-corner-m border border-transparent px-2 py-1 transition-colors duration-200 ease-ui hover:bg-ui-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-focus"
 					:class="lastPlayedId === song.id ? 'bg-ui-selected-accent' : ''"
+					role="button"
+					tabindex="0"
 					@click="handlePlay(song)"
+					@keydown.enter.self.prevent="handlePlay(song)"
+					@keydown.space.self.prevent="handlePlay(song)"
 				>
 					<span v-if="song.track_no > 0" class="w-6 shrink-0 text-right text-xs tabular-nums text-tx-muted">
 						{{ song.track_no }}
@@ -321,8 +356,8 @@ onBeforeUnmount(() => {
 				{{ error }}
 				<template #actions>
 					<ActionButton
-						:label="loading ? t('servers.retrying') : t('servers.retry')"
-						:loading="loading"
+						:label="loading || searchLoading ? t('servers.retrying') : t('servers.retry')"
+						:loading="loading || searchLoading"
 						variant="secondary"
 						size="sm"
 						@click="searching ? runSearch(searchQuery.trim()) : loadAlbums()"
@@ -331,7 +366,7 @@ onBeforeUnmount(() => {
 			</AlertMessage>
 
 			<div class="min-h-0 flex-1 overflow-hidden px-4">
-				<div v-if="loading || loadingAlbum" class="flex h-full items-center justify-center">
+				<div v-if="searching ? searchLoading || loadingAlbum : loading || loadingAlbum" class="flex h-full items-center justify-center">
 					<LoadingState :label="t('servers.loading')" />
 				</div>
 
@@ -345,20 +380,21 @@ onBeforeUnmount(() => {
 						<section v-if="results.albums.length" class="mb-4">
 							<h2 class="mb-2 text-xs uppercase tracking-[0.14em] text-tx-muted">{{ t('servers.albumsHeading') }}</h2>
 							<div class="grid gap-3" :style="{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }">
-								<div
+								<button
+									type="button"
 									v-for="album in results.albums"
 									:key="album.id"
-									class="flex h-[80px] min-w-0 cursor-pointer items-center gap-3 overflow-hidden rounded-corner-l border border-ui-line bg-ui-surface/70 p-3 transition-colors duration-200 ease-ui hover:bg-ui-hover"
+									class="flex h-[80px] w-full text-left min-w-0 cursor-pointer items-center gap-3 overflow-hidden rounded-corner-l border border-ui-line bg-ui-surface/70 p-3 transition-colors duration-200 ease-ui hover:bg-ui-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-focus"
 									@click="openAlbumDetail(album)"
 								>
-									<div class="flex size-12 shrink-0 items-center justify-center rounded-corner-m bg-ui-selected-accent">
+									<span class="flex size-12 shrink-0 items-center justify-center rounded-corner-m bg-ui-selected-accent">
 										<ThemeIcon name="folder-music-symbolic" type="symbol" :size="24" :alt="t('servers.albumIconAlt')" />
-									</div>
-									<div class="min-w-0 flex-1">
-										<h3 class="truncate text-sm font-semibold">{{ album.name }}</h3>
-										<p class="truncate text-xs text-tx-muted">{{ album.artist || t('common.unknownArtist') }}</p>
-									</div>
-								</div>
+									</span>
+									<span class="block min-w-0 flex-1">
+										<span class="block truncate text-sm font-semibold">{{ album.name }}</span>
+										<span class="block truncate text-xs text-tx-muted">{{ album.artist || t('common.unknownArtist') }}</span>
+									</span>
+								</button>
 							</div>
 						</section>
 
@@ -368,9 +404,13 @@ onBeforeUnmount(() => {
 								<li
 									v-for="song in results.songs"
 									:key="song.id"
-									class="flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-corner-m border border-transparent px-2 py-1 transition-colors duration-200 ease-ui hover:bg-ui-hover"
+									class="flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-corner-m border border-transparent px-2 py-1 transition-colors duration-200 ease-ui hover:bg-ui-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-focus"
 									:class="lastPlayedId === song.id ? 'bg-ui-selected-accent' : ''"
+									role="button"
+									tabindex="0"
 									@click="handlePlay(song)"
+									@keydown.enter.self.prevent="handlePlay(song)"
+									@keydown.space.self.prevent="handlePlay(song)"
 								>
 									<div class="min-w-0 flex-1">
 										<p class="truncate text-sm text-tx-main">{{ song.title }}</p>
@@ -407,25 +447,26 @@ onBeforeUnmount(() => {
 						v-slot="{ item: row }"
 					>
 						<div class="grid gap-3 pb-3" :style="{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }">
-							<div
+							<button
+								type="button"
 								v-for="album in row.items"
 								:key="album.id"
-								class="flex h-[80px] min-w-0 cursor-pointer items-center gap-3 overflow-hidden rounded-corner-l border border-ui-line bg-ui-surface/70 p-3 transition-colors duration-200 ease-ui hover:bg-ui-hover"
+								class="flex h-[80px] w-full text-left min-w-0 cursor-pointer items-center gap-3 overflow-hidden rounded-corner-l border border-ui-line bg-ui-surface/70 p-3 transition-colors duration-200 ease-ui hover:bg-ui-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-focus"
 								@click="openAlbumDetail(album)"
 							>
 								<!-- Sin dirección de portada utilizable desde la ventana: el icono. -->
-								<div class="flex size-12 shrink-0 items-center justify-center rounded-corner-m bg-ui-selected-accent">
+								<span class="flex size-12 shrink-0 items-center justify-center rounded-corner-m bg-ui-selected-accent">
 									<ThemeIcon name="folder-music-symbolic" type="symbol" :size="24" :alt="t('servers.albumIconAlt')" />
-								</div>
-								<div class="min-w-0 flex-1">
-									<h3 class="truncate text-sm font-semibold">{{ album.name }}</h3>
-									<p class="truncate text-xs text-tx-muted">{{ album.artist || t('common.unknownArtist') }}</p>
-									<div class="mt-1 flex min-w-0 flex-wrap gap-1">
+								</span>
+								<span class="block min-w-0 flex-1">
+									<span class="block truncate text-sm font-semibold">{{ album.name }}</span>
+									<span class="block truncate text-xs text-tx-muted">{{ album.artist || t('common.unknownArtist') }}</span>
+									<span class="mt-1 flex min-w-0 flex-wrap gap-1">
 										<Badge v-if="album.year">{{ album.year }}</Badge>
 										<Badge>{{ trackCount(album) }}</Badge>
-									</div>
-								</div>
-							</div>
+									</span>
+								</span>
+							</button>
 						</div>
 					</RecycleScroller>
 

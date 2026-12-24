@@ -144,8 +144,11 @@ pub async fn subsonic_play_song(
         audio.play_remote(RemotePlayback {
             url,
             // Identidad sin secreto para la ventana y el bus; la URL firmada
-            // (con el token) se queda en el campo `url`, que no se publica.
-            public_id: format!("subsonic:{}", song.id),
+            // (con el token) se queda en el campo `url`, que no se publica. Lleva
+            // la dirección del servidor para que dos pistas con el mismo id en
+            // servidores distintos no compartan identidad (si no, al cambiar de
+            // servidor el «suena ahora» de una se confundiría con el de la otra).
+            public_id: format!("subsonic:{}:{}", cliente.fuente_id(), song.id),
             title: song.title,
             artist: song.artist,
             album: song.album,
