@@ -21,11 +21,15 @@ import {
 	setPlaybackVolume,
 	stopPlayback as stopPlaybackCommand,
 } from '@/services/player.service';
+import { playSubsonicSong, type RemoteSong } from '@/services/subsonic.service';
 import {
 	createQueueEntries,
+	createRemoteQueueEntry,
 	elegirSiguiente,
 	findQueueEntry,
+	isRemotePath,
 	moveQueueEntry,
+	persistableQueuePaths,
 	type QueueEntry,
 	queuePaths,
 	type Repeticion,
@@ -48,6 +52,13 @@ export const usePlayerStore = defineStore('player', () => {
 	/** Las rutas de la cola, para todo lo que sólo necesita saber qué suena. */
 	const queue = computed(() => queuePaths(queueEntries.value));
 	const history = ref<string[]>([]);
+	/**
+	 * La pista de servidor que suena, o `null` si suena un archivo local. El
+	 * backend emite su identidad (`subsonic:<fuente>:<id>`) como `currentPath`,
+	 * que no se parece a la clave de la entrada de la cola: por eso se guarda
+	 * acá la pista misma, para poder re-encolarla en «repetir todo».
+	 */
+	const currentRemote = ref<RemoteSong | null>(null);
 	const favoritePaths = ref<string[]>([]);
 	const trackCacheByPath = shallowRef<Record<string, DroppedPlaybackTrack>>({});
 	const positionSeconds = ref(0);
@@ -264,7 +275,7 @@ export const usePlayerStore = defineStore('player', () => {
 			try {
 				window.localStorage.setItem(
 					'resonance.track-cache',
-					JSON.stringify(Object.fromEntries(entries))
+					JSON.stringify(Object.fromEntries(entries.filter(([path]) => !isRemotePath(path))))
 				);
 				return;
 			} catch {
@@ -288,8 +299,8 @@ export const usePlayerStore = defineStore('player', () => {
 			await initPlaybackStorage();
 			if (playbackStorage.value) {
 				const payload = {
-					currentPath: currentPath.value,
-					queue: queue.value,
+					currentPath: isRemotePath(currentPath.value) ? null : currentPath.value,
+					queue: persistableQueuePaths(queueEntries.value),
 					positionSeconds: positionSeconds.value,
 					isPlaying: isPlaying.value,
 					volume: volume.value,
@@ -302,8 +313,8 @@ export const usePlayerStore = defineStore('player', () => {
 			// Fallback to localStorage if plugin-store not available
 			if (typeof window !== 'undefined') {
 				const payload = {
-					currentPath: currentPath.value,
-					queue: queue.value,
+					currentPath: isRemotePath(currentPath.value) ? null : currentPath.value,
+					queue: persistableQueuePaths(queueEntries.value),
 					positionSeconds: positionSeconds.value,
 					isPlaying: isPlaying.value,
 					volume: volume.value,
@@ -337,7 +348,7 @@ export const usePlayerStore = defineStore('player', () => {
 			queueEntries.value = createQueueEntries(
 				Array.isArray(parsed.queue)
 					? (parsed.queue.filter(
-							(p: unknown) => typeof p === 'string' && (p as string).length > 0
+							(p: unknown) => typeof p === 'string' && (p as string).length > 0 && !isRemotePath(p)
 						) as string[])
 					: []
 			);
@@ -458,6 +469,23 @@ export const usePlayerStore = defineStore('player', () => {
 		}, durationMs);
 	};
 
+	/** Lo que suena, como entrada: conserva la parte remota para re-encolarla. */
+	const currentEntry = (): string | QueueEntry | null => {
+		if (currentRemote.value && currentPath.value) {
+			return { ...createRemoteQueueEntry(currentRemote.value), path: currentPath.value };
+		}
+		return currentPath.value;
+	};
+
+	/** Reproduce una entrada de la cola: remota por el servidor, local por archivo. */
+	const playEntry = async (entry: QueueEntry) => {
+		if (entry.remote) {
+			await playRemote(entry.remote);
+			return;
+		}
+		await playDropped(entry.path);
+	};
+
 	const playNextInQueue = async () => {
 		if (isAdvancingQueue.value) {
 			return;
@@ -469,7 +497,7 @@ export const usePlayerStore = defineStore('player', () => {
 		// sigue hablando de esa canción y no de la que le quedó el lugar.
 		const { siguiente, cola } = elegirSiguiente(
 			queueEntries.value,
-			currentPath.value,
+			currentEntry(),
 			settingsStore.repeticion,
 			settingsStore.aleatorio
 		);
@@ -477,12 +505,17 @@ export const usePlayerStore = defineStore('player', () => {
 			return;
 		}
 
-		const nextPath = siguiente;
 		queueEntries.value = cola;
 		isAdvancingQueue.value = true;
 		try {
-			await playDropped(nextPath);
+			await playEntry(siguiente);
 		} catch {
+			// Se baja la bandera antes de reintentar: la llamada recursiva tiene su
+			// propio guard por `isAdvancingQueue`, así que si siguiera en `true`
+			// volvería en el acto sin reproducir nada y la cola se trabaría en la
+			// entrada que falló. (Con una pista local el error no llegaba acá
+			// —`playDropped` se lo traga—; una remota sí lo propaga.)
+			isAdvancingQueue.value = false;
 			if (queue.value.length > 0) {
 				await playNextInQueue();
 			}
@@ -567,7 +600,7 @@ export const usePlayerStore = defineStore('player', () => {
 		}
 		queueEntries.value = rest;
 
-		if (currentPath.value && currentPath.value !== metadata.path) {
+		if (currentPath.value && currentPath.value !== metadata.path && !currentRemote.value) {
 			history.value.push(currentPath.value);
 		}
 
@@ -582,6 +615,7 @@ export const usePlayerStore = defineStore('player', () => {
 			cover_data_url: metadata.cover_data_url,
 			dominant_color: metadata.dominant_color,
 		};
+		currentRemote.value = null;
 		currentTrack.value = track;
 		cacheTrackMetadata(track);
 		currentPath.value = metadata.path;
@@ -934,9 +968,15 @@ export const usePlayerStore = defineStore('player', () => {
 				console.log('[playDropped] Track sincronizado en SQLite');
 			}
 
-			if (recordHistory && currentPath.value && currentPath.value !== track.path) {
+			if (
+				recordHistory &&
+				currentPath.value &&
+				currentPath.value !== track.path &&
+				!currentRemote.value
+			) {
 				history.value.push(currentPath.value);
 			}
+			currentRemote.value = null;
 			currentTrack.value = track;
 			cacheTrackMetadata(track);
 			currentPath.value = track.path;
@@ -947,6 +987,27 @@ export const usePlayerStore = defineStore('player', () => {
 		} catch (dropError: unknown) {
 			console.error('[playDropped] Error:', dropError);
 			error.value = t('player.dropError').replace('{0}', () => String(dropError));
+		} finally {
+			busy.value = false;
+		}
+	};
+
+	/**
+	 * Reproduce una pista de servidor. No toca el historial (sólo guarda rutas
+	 * locales) y avisa al backend de que no hay siguiente para mezclar: no se
+	 * hace crossfade con una pista remota.
+	 */
+	const playRemote = async (song: RemoteSong) => {
+		busy.value = true;
+		error.value = '';
+		try {
+			currentRemote.value = song;
+			await playSubsonicSong(song);
+		} catch (remoteError: unknown) {
+			currentRemote.value = null;
+			// Se propaga: quien llama decide cómo mostrarlo (la vista de servidores
+			// lo muestra en su propio aviso; el avance de la cola salta a la siguiente).
+			throw remoteError;
 		} finally {
 			busy.value = false;
 		}
@@ -1218,6 +1279,43 @@ export const usePlayerStore = defineStore('player', () => {
 		await playDropped(firstPath);
 	};
 
+	/**
+	 * Reproduce una lista de pistas de servidor: la primera suena ya y el resto
+	 * queda al frente de la cola para que avance sola. Las entradas remotas
+	 * viejas se reemplazan; las locales ya encoladas siguen detrás.
+	 */
+	const playRemoteList = async (songs: RemoteSong[]) => {
+		const [first, ...rest] = songs;
+		if (!first) {
+			return;
+		}
+
+		const localEntries = queueEntries.value.filter((entry) => !entry.remote);
+		queueEntries.value = [...rest.map(createRemoteQueueEntry), ...localEntries];
+		for (const song of songs) {
+			cacheRemoteMetadata(song);
+		}
+		await playRemote(first);
+	};
+
+	const cacheRemoteMetadata = (song: RemoteSong) => {
+		const path = createRemoteQueueEntry(song).path;
+		trackCacheByPath.value = {
+			...trackCacheByPath.value,
+			[path]: {
+				path,
+				title: song.title,
+				artist: song.artist,
+				album: song.album,
+				album_artist: song.album_artist,
+				track_no: song.track_no,
+				duration_seconds: song.duration,
+				cover_data_url: null,
+				dominant_color: null,
+			},
+		};
+	};
+
 	const advanceQueue = async () => {
 		await advancePlayback();
 	};
@@ -1259,7 +1357,10 @@ export const usePlayerStore = defineStore('player', () => {
 	watch(
 		[queue, currentPath],
 		() => {
-			const upcoming = queue.value.length > 0 ? queue.value[0] : null;
+			// Con una pista remota en juego, o como siguiente, no se pide crossfade:
+			// el backend no la puede mezclar y el fin de pista avanza igual.
+			const head = queueEntries.value[0];
+			const upcoming = head && !head.remote && !currentRemote.value ? head.path : null;
 			void setNextTrack(upcoming).catch(() => {
 				// A lost hint costs an overlap, never a track.
 			});
@@ -1312,6 +1413,7 @@ export const usePlayerStore = defineStore('player', () => {
 		enqueuePaths,
 		showGlobalBadge,
 		playAlbum,
+		playRemoteList,
 		isCurrentFavorite,
 		isFavoritePath,
 		isScanning,

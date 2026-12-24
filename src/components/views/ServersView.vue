@@ -23,16 +23,17 @@ import {
 	getSubsonicAlbum,
 	getSubsonicAlbums,
 	getSubsonicStatus,
-	playSubsonicSong,
 	type RemoteAlbum,
 	type RemoteSong,
 	type SearchResults,
 	searchSubsonic,
 } from '@/services/subsonic.service';
+import { usePlayerStore } from '@/stores/player';
 import { inRows } from '@/tools/lists';
 
 const { t } = useI18n();
 const router = useRouter();
+const player = usePlayerStore();
 
 /** Cuántos álbumes trae el backend por página; si llega menos, no hay más. */
 const PAGE_SIZE = 100;
@@ -228,12 +229,14 @@ const closeAlbum = () => {
 	error.value = '';
 };
 
-async function handlePlay(song: RemoteSong) {
+/** Reproduce desde la pista elegida y deja las siguientes de `list` en la cola. */
+async function handlePlay(song: RemoteSong, list: RemoteSong[]) {
 	bufferingSongId.value = song.id;
 	lastPlayedId.value = song.id;
 	error.value = '';
 	try {
-		await playSubsonicSong(song);
+		const start = list.findIndex((candidate) => candidate.id === song.id);
+		await player.playRemoteList(start >= 0 ? list.slice(start) : [song]);
 		// El indicador sigue hasta que llega el evento de reproducción.
 	} catch (err) {
 		bufferingSongId.value = null;
@@ -305,19 +308,16 @@ onBeforeUnmount(() => {
 				<li
 					v-for="song in openAlbum.songs"
 					:key="song.id"
-					class="flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-corner-m border border-transparent px-2 py-1 transition-colors duration-200 ease-ui hover:bg-ui-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-focus"
+					class="flex min-h-8 min-w-0 items-center gap-2 rounded-corner-m border border-transparent px-2 py-1 transition-colors duration-200 ease-ui hover:bg-ui-hover"
 					:class="lastPlayedId === song.id ? 'bg-ui-selected-accent' : ''"
-					role="button"
-					tabindex="0"
-					@click="handlePlay(song)"
-					@keydown.enter.self.prevent="handlePlay(song)"
-					@keydown.space.self.prevent="handlePlay(song)"
 				>
-					<span v-if="song.track_no > 0" class="w-6 shrink-0 text-right text-xs tabular-nums text-tx-muted">
-						{{ song.track_no }}
-					</span>
-					<p class="min-w-0 flex-1 truncate text-sm text-tx-main">{{ song.title }}</p>
-					<span class="shrink-0 text-xs tabular-nums text-tx-muted">{{ formatDuration(song.duration) }}</span>
+					<button type="button" class="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-corner-s text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-focus" @click="handlePlay(song, openAlbum.songs)">
+						<span v-if="song.track_no > 0" class="w-6 shrink-0 text-right text-xs tabular-nums text-tx-muted">
+							{{ song.track_no }}
+						</span>
+						<p class="min-w-0 flex-1 truncate text-sm text-tx-main">{{ song.title }}</p>
+						<span class="shrink-0 text-xs tabular-nums text-tx-muted">{{ formatDuration(song.duration) }}</span>
+					</button>
 					<ActionButton
 						label=""
 						:icon-alt="t('common.play')"
@@ -327,7 +327,7 @@ onBeforeUnmount(() => {
 						size="sm"
 						:loading="bufferingSongId === song.id"
 						stop-propagation
-						@click="handlePlay(song)"
+						@click="handlePlay(song, openAlbum.songs)"
 					/>
 				</li>
 			</ul>
@@ -404,19 +404,16 @@ onBeforeUnmount(() => {
 								<li
 									v-for="song in results.songs"
 									:key="song.id"
-									class="flex min-h-8 min-w-0 cursor-pointer items-center gap-2 rounded-corner-m border border-transparent px-2 py-1 transition-colors duration-200 ease-ui hover:bg-ui-hover focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-focus"
+									class="flex min-h-8 min-w-0 items-center gap-2 rounded-corner-m border border-transparent px-2 py-1 transition-colors duration-200 ease-ui hover:bg-ui-hover"
 									:class="lastPlayedId === song.id ? 'bg-ui-selected-accent' : ''"
-									role="button"
-									tabindex="0"
-									@click="handlePlay(song)"
-									@keydown.enter.self.prevent="handlePlay(song)"
-									@keydown.space.self.prevent="handlePlay(song)"
 								>
-									<div class="min-w-0 flex-1">
-										<p class="truncate text-sm text-tx-main">{{ song.title }}</p>
-										<p class="truncate text-xs text-tx-muted">{{ song.artist }} · {{ song.album }}</p>
-									</div>
-									<span class="shrink-0 text-xs tabular-nums text-tx-muted">{{ formatDuration(song.duration) }}</span>
+									<button type="button" class="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-corner-s text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ui-focus" @click="handlePlay(song, results.songs)">
+										<div class="min-w-0 flex-1">
+											<p class="truncate text-sm text-tx-main">{{ song.title }}</p>
+											<p class="truncate text-xs text-tx-muted">{{ song.artist }} · {{ song.album }}</p>
+										</div>
+										<span class="shrink-0 text-xs tabular-nums text-tx-muted">{{ formatDuration(song.duration) }}</span>
+									</button>
 									<ActionButton
 										label=""
 										:icon-alt="t('common.play')"
@@ -426,7 +423,7 @@ onBeforeUnmount(() => {
 										size="sm"
 										:loading="bufferingSongId === song.id"
 										stop-propagation
-										@click="handlePlay(song)"
+										@click="handlePlay(song, results.songs)"
 									/>
 								</li>
 							</ul>

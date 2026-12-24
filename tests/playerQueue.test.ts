@@ -1,13 +1,27 @@
 import { describe, expect, test } from 'bun:test';
+import type { RemoteSong } from '../src/services/subsonic.service';
 import {
 	createQueueEntries,
+	createRemoteQueueEntry,
 	elegirSiguiente,
 	findQueueEntry,
+	isRemotePath,
 	moveQueueEntry,
+	persistableQueuePaths,
 	queuePaths,
 	removeQueueEntry,
 	siguienteRepeticion,
 } from '../src/stores/playerQueue';
+
+const cancion = (id: string): RemoteSong => ({
+	id,
+	title: `Título ${id}`,
+	artist: 'Artista',
+	album: 'Álbum',
+	album_artist: 'Artista',
+	track_no: 1,
+	duration: 100,
+});
 
 /** La cola avanza sola: la canción que sonaba terminó y sale la primera. */
 const advance = <T>(entries: T[]): T[] => entries.slice(1);
@@ -129,7 +143,7 @@ describe('qué suena después', () => {
 			false
 		);
 
-		expect(siguiente).toBe('/m/a.mp3');
+		expect(siguiente?.path).toBe('/m/a.mp3');
 		expect(queuePaths(quedan)).toEqual(['/m/b.mp3']);
 	});
 
@@ -139,7 +153,7 @@ describe('qué suena después', () => {
 
 		const { siguiente, cola: quedan } = elegirSiguiente(original, '/m/actual.mp3', 'uno', false);
 
-		expect(siguiente).toBe('/m/actual.mp3');
+		expect(siguiente?.path).toBe('/m/actual.mp3');
 		expect(queuePaths(quedan)).toEqual(['/m/a.mp3', '/m/b.mp3']);
 	});
 
@@ -151,7 +165,7 @@ describe('qué suena después', () => {
 			false
 		);
 
-		expect(siguiente).toBe('/m/a.mp3');
+		expect(siguiente?.path).toBe('/m/a.mp3');
 		expect(queuePaths(quedan)).toEqual(['/m/b.mp3', '/m/actual.mp3']);
 	});
 
@@ -162,7 +176,7 @@ describe('qué suena después', () => {
 
 		for (let vuelta = 0; vuelta < 6; vuelta += 1) {
 			const paso = elegirSiguiente(quedan, actual, 'todo', false);
-			actual = paso.siguiente as string;
+			actual = paso.siguiente?.path as string;
 			quedan = paso.cola;
 			sonaron.push(actual);
 		}
@@ -188,7 +202,7 @@ describe('qué suena después', () => {
 			() => 0.7
 		);
 
-		expect(siguiente).toBe('/m/c.mp3');
+		expect(siguiente?.path).toBe('/m/c.mp3');
 		expect(queuePaths(quedan)).toEqual(['/m/a.mp3', '/m/b.mp3']);
 	});
 
@@ -202,7 +216,7 @@ describe('qué suena después', () => {
 				true,
 				() => azar
 			);
-			elegidas.add(siguiente as string);
+			elegidas.add(siguiente?.path as string);
 		}
 
 		expect(elegidas.size).toBe(3);
@@ -212,18 +226,103 @@ describe('qué suena después', () => {
 		// `Math.random` nunca devuelve 1, pero esto recibe cualquier función.
 		const { siguiente } = elegirSiguiente(cola('/m/a.mp3'), null, 'ninguna', true, () => 1);
 
-		expect(siguiente).toBe('/m/a.mp3');
+		expect(siguiente?.path).toBe('/m/a.mp3');
 	});
 
 	test('con la cola vacía no suena nada, salvo que se repita una', () => {
 		expect(elegirSiguiente([], '/m/actual.mp3', 'ninguna', false).siguiente).toBeNull();
 		expect(elegirSiguiente([], '/m/actual.mp3', 'todo', false).siguiente).toBeNull();
-		expect(elegirSiguiente([], '/m/actual.mp3', 'uno', false).siguiente).toBe('/m/actual.mp3');
+		expect(elegirSiguiente([], '/m/actual.mp3', 'uno', false).siguiente?.path).toBe(
+			'/m/actual.mp3'
+		);
 	});
 
 	test('el botón de repetir cicla por los tres estados', () => {
 		expect(siguienteRepeticion('ninguna')).toBe('todo');
 		expect(siguienteRepeticion('todo')).toBe('uno');
 		expect(siguienteRepeticion('uno')).toBe('ninguna');
+	});
+});
+
+describe('las entradas remotas de la cola', () => {
+	test('una entrada remota lleva la pista, una clave subsonic y un id propio', () => {
+		const a = createRemoteQueueEntry(cancion('s1'));
+		const b = createRemoteQueueEntry(cancion('s1'));
+
+		expect(a.path).toBe('subsonic:s1');
+		expect(a.remote).toEqual(cancion('s1'));
+		expect(a.id).not.toBe(b.id);
+	});
+
+	test('isRemotePath distingue la clave remota de una ruta local o de nada', () => {
+		expect(isRemotePath('subsonic:s1')).toBe(true);
+		expect(isRemotePath('subsonic:srv:s1')).toBe(true);
+		expect(isRemotePath('/musica/a.mp3')).toBe(false);
+		expect(isRemotePath(null)).toBe(false);
+		expect(isRemotePath(undefined)).toBe(false);
+	});
+
+	test('lo persistible descarta las remotas y conserva el orden de las locales', () => {
+		const cola = [
+			...createQueueEntries(['/m/a.mp3']),
+			createRemoteQueueEntry(cancion('s1')),
+			...createQueueEntries(['/m/b.mp3']),
+			createRemoteQueueEntry(cancion('s2')),
+			...createQueueEntries(['/m/c.mp3']),
+		];
+
+		expect(persistableQueuePaths(cola)).toEqual(['/m/a.mp3', '/m/b.mp3', '/m/c.mp3']);
+	});
+
+	test('elegirSiguiente devuelve la entrada remota completa, no sólo su ruta', () => {
+		const remota = createRemoteQueueEntry(cancion('s1'));
+
+		const { siguiente, cola } = elegirSiguiente(
+			[remota, ...createQueueEntries(['/m/a.mp3'])],
+			null,
+			'ninguna',
+			false
+		);
+
+		expect(siguiente).toBe(remota);
+		expect(siguiente?.remote).toEqual(cancion('s1'));
+		expect(queuePaths(cola)).toEqual(['/m/a.mp3']);
+	});
+
+	test('repetir todo re-encola la remota que suena con un id nuevo y conservando la pista', () => {
+		const actual = createRemoteQueueEntry(cancion('s1'));
+
+		const { siguiente, cola } = elegirSiguiente(
+			createQueueEntries(['/m/a.mp3']),
+			actual,
+			'todo',
+			false
+		);
+
+		expect(siguiente?.path).toBe('/m/a.mp3');
+		expect(cola).toHaveLength(1);
+		expect(cola[0].remote).toEqual(cancion('s1'));
+		expect(cola[0].id).not.toBe(actual.id);
+	});
+
+	test('repetir una devuelve la misma entrada remota y no toca la cola', () => {
+		const actual = createRemoteQueueEntry(cancion('s1'));
+		const original = createQueueEntries(['/m/a.mp3']);
+
+		const { siguiente, cola } = elegirSiguiente(original, actual, 'uno', false);
+
+		expect(siguiente).toBe(actual);
+		expect(cola).toBe(original);
+	});
+
+	test('el aleatorio con remotas respeta el azar y no mezcla la cola', () => {
+		const r1 = createRemoteQueueEntry(cancion('s1'));
+		const r2 = createRemoteQueueEntry(cancion('s2'));
+		const local = createQueueEntries(['/m/a.mp3'])[0];
+
+		const { siguiente, cola } = elegirSiguiente([r1, local, r2], null, 'ninguna', true, () => 0.9);
+
+		expect(siguiente).toBe(r2);
+		expect(cola).toEqual([r1, local]);
 	});
 });

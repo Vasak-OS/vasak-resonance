@@ -77,14 +77,48 @@ pub fn status() -> SubsonicStatus {
 /// Guarda un servidor: la dirección y el usuario en la base, la contraseña en el
 /// llavero. Se usa después de que un `ping` confirmó que las credenciales
 /// sirven, para no dejar guardado algo que no entra.
+/// Qué hacer con el llavero si la escritura de ajustes falla en `save_connection`
+/// después de haber (sobre)escrito la contraseña. Se separa de la E/S del llavero
+/// para poder probar la decisión sin un Secret Service.
+enum RecuperacionLlavero {
+    /// Restaurar la contraseña anterior: mismo servidor y la había, así la
+    /// configuración vieja que queda en la base sigue emparejada con su contraseña.
+    Restaurar,
+    /// Borrar la entrada nueva: servidor nuevo, o el mismo sin contraseña previa,
+    /// que si no quedaría para una dirección que nunca llegó a guardarse.
+    Borrar,
+}
+
+fn recuperacion_tras_fallo(
+    mismo_servidor: bool,
+    habia_password_previa: bool,
+) -> RecuperacionLlavero {
+    if mismo_servidor && habia_password_previa {
+        RecuperacionLlavero::Restaurar
+    } else {
+        RecuperacionLlavero::Borrar
+    }
+}
+
 pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> {
     let db_path = get_database_path()?;
     let db = open_database(&db_path)?;
 
     let anterior = get_setting(&db, CLAVE_URL).unwrap_or_default();
+    let mismo_servidor = anterior == conn.base_url;
 
-    // El servidor nuevo se escribe **del todo** antes de tocar lo viejo: primero
-    // la contraseña en el llavero, después la dirección y el usuario en una sola
+    // Con el mismo servidor, `guardar_password` pisa la entrada (indexada sólo por
+    // la dirección), así que primero leemos la contraseña que había para poder
+    // restaurarla si la escritura de ajustes falla. Si no, quedaría la contraseña
+    // nueva emparejada con el usuario viejo que conservaría la base.
+    let password_previa = if mismo_servidor {
+        cargar_password(&conn.base_url).ok()
+    } else {
+        None
+    };
+
+    // El servidor se escribe **del todo** antes de tocar lo viejo: primero la
+    // contraseña en el llavero, después la dirección y el usuario en una sola
     // transacción. Si se borrara la contraseña vieja primero (como antes) y algo
     // fallara después, el servidor anterior quedaría configurado pero sin su
     // contraseña, y sin forma de recuperarla.
@@ -106,13 +140,20 @@ pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> 
             .map_err(|e| format!("No se pudo confirmar la configuración: {e}"))
     };
     if let Err(e) = escribir() {
-        // Si la base no se pudo escribir y el servidor es nuevo, se deshace la
-        // contraseña que acabamos de poner: sin esto quedaría una entrada en el
-        // llavero para una dirección que nunca se guardó, y `forget` no la
-        // encontraría. Con la misma dirección no se toca: `connected_client`
-        // sigue usando la contraseña que ya había.
-        if anterior != conn.base_url {
-            let _ = borrar_password(&conn.base_url);
+        // Si la escritura falla, se deshace lo que pusimos en el llavero para no
+        // dejar un emparejamiento a medias. Con el mismo servidor se restaura la
+        // contraseña anterior (así `connected_client` sigue usando la que ya
+        // funcionaba); con un servidor nuevo —o el mismo sin contraseña previa— se
+        // borra la entrada nueva, que si no quedaría para una dirección sin guardar.
+        match recuperacion_tras_fallo(mismo_servidor, password_previa.is_some()) {
+            RecuperacionLlavero::Restaurar => {
+                if let Some(previa) = &password_previa {
+                    let _ = guardar_password(&conn.base_url, previa.as_str());
+                }
+            }
+            RecuperacionLlavero::Borrar => {
+                let _ = borrar_password(&conn.base_url);
+            }
         }
         return Err(e);
     }
@@ -145,6 +186,11 @@ pub fn forget() -> Result<(), String> {
     // fallara, un reintento ya no sabría de qué entrada borrar la contraseña y
     // quedaría huérfana. Propagar el error con la dirección intacta deja que el
     // reintento la encuentre. Un borrado sobre una entrada inexistente es `Ok`.
+    // Guardamos la contraseña antes de borrarla: si el vaciado de ajustes falla
+    // después, la volvemos a poner y el estado queda consistente (configurado y
+    // con contraseña) en vez de «configurado pero sin contraseña» —que `status`
+    // informaría como conectado y `connected_client` no podría cargar—.
+    let password_previa = cargar_password(&url).ok();
     borrar_password(&url)?;
 
     db.execute_batch("BEGIN")
@@ -153,6 +199,12 @@ pub fn forget() -> Result<(), String> {
         set_setting(&db, CLAVE_URL, "").and_then(|()| set_setting(&db, CLAVE_USUARIO, ""));
     if let Err(e) = limpieza {
         let _ = db.execute_batch("ROLLBACK");
+        // El borrado del llavero ya ocurrió; como los ajustes siguen con la
+        // dirección y el usuario, restauramos la contraseña para no quedar
+        // «configurado sin contraseña». El reintento volverá a borrar y vaciar.
+        if let Some(previa) = &password_previa {
+            let _ = guardar_password(&url, previa.as_str());
+        }
         return Err(e);
     }
     db.execute_batch("COMMIT")
@@ -226,4 +278,30 @@ fn cargar_password(_base_url: &str) -> Result<Zeroizing<String>, String> {
 #[cfg(not(target_os = "linux"))]
 fn borrar_password(_base_url: &str) -> Result<(), String> {
     Err("El llavero sólo está disponible en Linux.".to_string())
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn si_falla_la_escritura_se_restaura_la_clave_solo_en_el_mismo_servidor_con_previa() {
+        assert!(matches!(
+            recuperacion_tras_fallo(true, true),
+            RecuperacionLlavero::Restaurar
+        ));
+    }
+
+    #[test]
+    fn si_falla_la_escritura_se_borra_la_clave_nueva_en_los_otros_casos() {
+        for (mismo, previa) in [(true, false), (false, true), (false, false)] {
+            assert!(
+                matches!(
+                    recuperacion_tras_fallo(mismo, previa),
+                    RecuperacionLlavero::Borrar
+                ),
+                "({mismo}, {previa}) tendría que borrar"
+            );
+        }
+    }
 }
