@@ -129,8 +129,14 @@ export function elegirSiguiente(
 	aleatorio: boolean,
 	azar: () => number = Math.random
 ): { siguiente: QueueEntry | null; cola: QueueEntry[] } {
-	const actualEntry =
-		typeof actual === 'string' ? (actual ? createQueueEntry(actual) : null) : actual;
+	let actualEntry: QueueEntry | null;
+	if (typeof actual !== 'string') {
+		actualEntry = actual;
+	} else if (actual) {
+		actualEntry = createQueueEntry(actual);
+	} else {
+		actualEntry = null;
+	}
 
 	// Repetir una sola no toca la cola: lo que haya después sigue esperando su
 	// turno para cuando se apague.
