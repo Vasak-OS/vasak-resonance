@@ -109,10 +109,11 @@ pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> 
 
     // Con el mismo servidor, `guardar_password` pisa la entrada (indexada sólo por
     // la dirección), así que primero leemos la contraseña que había para poder
-    // restaurarla si la escritura de ajustes falla. Si no, quedaría la contraseña
-    // nueva emparejada con el usuario viejo que conservaría la base.
+    // restaurarla si la escritura de ajustes falla. `leer_password_si_hay` distingue
+    // «no hay» (sigue, con `None`) de un error real de lectura: en ese caso `?`
+    // aborta **antes** de pisar nada, para no perder la contraseña que no se pudo leer.
     let password_previa = if mismo_servidor {
-        cargar_password(&conn.base_url).ok()
+        leer_password_si_hay(&conn.base_url)?
     } else {
         None
     };
@@ -148,7 +149,16 @@ pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> 
         match recuperacion_tras_fallo(mismo_servidor, password_previa.is_some()) {
             RecuperacionLlavero::Restaurar => {
                 if let Some(previa) = &password_previa {
-                    let _ = guardar_password(&conn.base_url, previa.as_str());
+                    if let Err(restaurar_err) = guardar_password(&conn.base_url, previa.as_str()) {
+                        // Doble fallo: la escritura falló y encima no se pudo volver
+                        // a poner la contraseña anterior. Lo decimos en vez de tragar
+                        // el error, porque el servidor queda con un emparejamiento
+                        // incorrecto hasta reconfigurarlo.
+                        return Err(format!(
+                            "{e}. Además, no se pudo restaurar la contraseña anterior \
+                             ({restaurar_err}); reconfigurá el servidor."
+                        ));
+                    }
                 }
             }
             RecuperacionLlavero::Borrar => {
@@ -184,31 +194,42 @@ pub fn forget() -> Result<(), String> {
     // Primero el llavero, con la dirección todavía guardada; recién después se
     // vacía la configuración. Al revés —vaciar y después borrar—, si el borrado
     // fallara, un reintento ya no sabría de qué entrada borrar la contraseña y
-    // quedaría huérfana. Propagar el error con la dirección intacta deja que el
-    // reintento la encuentre. Un borrado sobre una entrada inexistente es `Ok`.
-    // Guardamos la contraseña antes de borrarla: si el vaciado de ajustes falla
-    // después, la volvemos a poner y el estado queda consistente (configurado y
-    // con contraseña) en vez de «configurado pero sin contraseña» —que `status`
-    // informaría como conectado y `connected_client` no podría cargar—.
-    let password_previa = cargar_password(&url).ok();
+    // quedaría huérfana. Un borrado sobre una entrada inexistente es `Ok`.
+    //
+    // Leemos la contraseña antes de borrarla, como red de seguridad: si el vaciado
+    // de ajustes falla, la restauramos. Es best-effort a propósito —un error de
+    // lectura no debe bloquear la desconexión—, así que un fallo de lectura deja
+    // `None` y seguimos igual.
+    let password_previa = leer_password_si_hay(&url).ok().flatten();
     borrar_password(&url)?;
 
-    db.execute_batch("BEGIN")
-        .map_err(|e| format!("No se pudo abrir la transacción: {e}"))?;
-    let limpieza =
-        set_setting(&db, CLAVE_URL, "").and_then(|()| set_setting(&db, CLAVE_USUARIO, ""));
-    if let Err(e) = limpieza {
-        let _ = db.execute_batch("ROLLBACK");
-        // El borrado del llavero ya ocurrió; como los ajustes siguen con la
-        // dirección y el usuario, restauramos la contraseña para no quedar
-        // «configurado sin contraseña». El reintento volverá a borrar y vaciar.
+    // Toda la transacción en un bloque para poder restaurar la contraseña ante
+    // **cualquier** fallo (BEGIN, escritura o COMMIT), no sólo el de la escritura:
+    // si no, un fallo de BEGIN/COMMIT dejaría el servidor «configurado pero sin
+    // contraseña» —que `status` informaría como conectado y `connected_client` no
+    // podría cargar—.
+    let vaciar = || -> Result<(), String> {
+        db.execute_batch("BEGIN")
+            .map_err(|e| format!("No se pudo abrir la transacción: {e}"))?;
+        let limpieza =
+            set_setting(&db, CLAVE_URL, "").and_then(|()| set_setting(&db, CLAVE_USUARIO, ""));
+        if let Err(e) = limpieza {
+            let _ = db.execute_batch("ROLLBACK");
+            return Err(e);
+        }
+        db.execute_batch("COMMIT")
+            .map_err(|e| format!("No se pudo confirmar el borrado de la configuración: {e}"))
+    };
+    if let Err(e) = vaciar() {
         if let Some(previa) = &password_previa {
-            let _ = guardar_password(&url, previa.as_str());
+            if let Err(restaurar_err) = guardar_password(&url, previa.as_str()) {
+                return Err(format!(
+                    "{e}. Además, no se pudo restaurar la contraseña ({restaurar_err})."
+                ));
+            }
         }
         return Err(e);
     }
-    db.execute_batch("COMMIT")
-        .map_err(|e| format!("No se pudo confirmar el borrado de la configuración: {e}"))?;
     Ok(())
 }
 
@@ -252,6 +273,22 @@ fn cargar_password(base_url: &str) -> Result<Zeroizing<String>, String> {
     }
 }
 
+/// La contraseña guardada, o `None` si no hay ninguna entrada.
+///
+/// A diferencia de `cargar_password`, distingue «no hay» (`Ok(None)`) de un error
+/// real del llavero (`Err`): así quien va a pisar la entrada puede abortar antes
+/// si no pudo leer la que había, en vez de perderla.
+#[cfg(target_os = "linux")]
+fn leer_password_si_hay(base_url: &str) -> Result<Option<Zeroizing<String>>, String> {
+    match entrada(base_url)?.get_password() {
+        Ok(password) => Ok(Some(Zeroizing::new(password))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(format!(
+            "No se pudo leer la contraseña del llavero: {error}"
+        )),
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn borrar_password(base_url: &str) -> Result<(), String> {
     match entrada(base_url)?.delete_credential() {
@@ -273,6 +310,11 @@ fn guardar_password(_base_url: &str, _password: &str) -> Result<(), String> {
 #[cfg(not(target_os = "linux"))]
 fn cargar_password(_base_url: &str) -> Result<Zeroizing<String>, String> {
     Err("El llavero sólo está disponible en Linux.".to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn leer_password_si_hay(_base_url: &str) -> Result<Option<Zeroizing<String>>, String> {
+    Ok(None)
 }
 
 #[cfg(not(target_os = "linux"))]
