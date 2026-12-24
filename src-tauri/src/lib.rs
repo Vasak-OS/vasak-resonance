@@ -6,6 +6,7 @@ mod commands;
 mod db;
 mod discord;
 mod historial;
+mod instancia_unica;
 mod lastfm;
 #[cfg(target_os = "linux")]
 mod layer_shell;
@@ -122,6 +123,17 @@ pub fn run() {
         // arranca otro plugin es de los más probables y de los que menos rastro
         // dejan — sin esto sólo queda un volcado de núcleo sin símbolos.
         .plugin(tauri_plugin_vsk_journal::init())
+        // Una sola copia de Resonance por sesión. Abrir una canción con el
+        // reproductor ya corriendo —el «abrir con» del gestor, o
+        // `vasak-resonance cancion.flac`— la reproduce en la instancia viva en
+        // lugar de levantar un segundo WebKit con otra salida de audio al lado.
+        // Va **después** del diario aunque el plugin sugiera registrarlo
+        // primero: lo que se gana adelantándolo —que el segundo proceso salga
+        // unos milisegundos antes— no compensa perder el rastro de un pánico
+        // ocurrido justo ahí. El pegamento vive en `instancia_unica`.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            instancia_unica::traer_al_frente_y_reproducir(app, argv);
+        }))
         .plugin(tauri_plugin_vsk_contextual_menu::init())
         .plugin(tauri_plugin_vicons::init())
         .setup(move |app| {
@@ -156,32 +168,17 @@ pub fn run() {
             // nada y la aplicación no se entera.
             app.manage(discord::DiscordPresence::iniciar());
 
-            let maybe_args: Vec<String> = std::env::args().skip(1).collect();
-            if !maybe_args.is_empty() {
-                for raw in maybe_args.into_iter() {
-                    let candidate = if raw.starts_with("file://") {
-                        if raw.starts_with("file:///") {
-                            raw.replacen("file://", "", 1)
-                        } else if raw.starts_with("file://localhost/") {
-                            raw.replacen("file://localhost", "", 1)
-                        } else {
-                            raw.replacen("file://", "", 1)
-                        }
-                    } else {
-                        raw
-                    };
-
-                    let path = std::path::PathBuf::from(candidate);
-                    if path.exists() && path.is_file() {
-                        let play_path = path.to_string_lossy().to_string();
-                        let audio_clone = audio_state.clone();
-                        // Spawn so setup doesn't block; play_file will queue into audio thread.
-                        std::thread::spawn(move || {
-                            let _ = audio_clone.play_file(play_path, None);
-                        });
-                        break;
-                    }
-                }
+            // El audio pasado por argumento en el arranque en frío. Usa el mismo
+            // resolvedor que la segunda instancia (ver `instancia_unica`), así
+            // abrir desde la terminal y abrir con el reproductor ya corriendo se
+            // comportan igual.
+            if let Some(ruta) = instancia_unica::primer_audio(std::env::args().skip(1)) {
+                let audio_clone = audio_state.clone();
+                // En un hilo aparte para no bloquear `setup`: `play_file` encola
+                // en el hilo de audio.
+                std::thread::spawn(move || {
+                    let _ = audio_clone.play_file(ruta, None);
+                });
             }
             Ok(())
         })
