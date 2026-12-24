@@ -162,7 +162,21 @@ pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> 
                 }
             }
             RecuperacionLlavero::Borrar => {
-                let _ = borrar_password(&conn.base_url);
+                if let Err(borrar_err) = borrar_password(&conn.base_url) {
+                    // Con el mismo servidor sin contraseña previa, la nueva ya se
+                    // escribió y ahora no se pudo quitar: queda emparejada con el
+                    // usuario viejo que conservó la base. Lo decimos para que se
+                    // reconfigure. Con un servidor nuevo, en cambio, la entrada que
+                    // no se pudo borrar es sólo una huérfana de una dirección sin
+                    // guardar (la conexión activa sigue intacta): ahí no se propaga,
+                    // se devuelve el error de la transacción tal cual.
+                    if mismo_servidor {
+                        return Err(format!(
+                            "{e}. Además, no se pudo quitar la contraseña nueva \
+                             ({borrar_err}); reconfigurá el servidor."
+                        ));
+                    }
+                }
             }
         }
         return Err(e);
