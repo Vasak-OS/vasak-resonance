@@ -18,6 +18,8 @@ mod mpris;
 mod radio;
 mod remote_control;
 mod structs;
+mod subsonic;
+mod subsonic_store;
 #[cfg(target_os = "linux")]
 mod wayfire_ipc;
 
@@ -223,6 +225,13 @@ pub fn run() {
             commands::modos::set_playback_modes,
             commands::discord::clear_discord_presence,
             commands::webkit::tune_webview,
+            commands::subsonic::subsonic_status,
+            commands::subsonic::subsonic_connect,
+            commands::subsonic::subsonic_disconnect,
+            commands::subsonic::subsonic_get_albums,
+            commands::subsonic::subsonic_get_album,
+            commands::subsonic::subsonic_search,
+            commands::subsonic::subsonic_play_song,
         ])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")

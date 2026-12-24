@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 use crate::audio::extract_now_playing_metadata_with_cover_cache;
-use crate::structs::{NowPlayingMetadata, PlaybackProgressEvent};
+use crate::structs::{NowPlayingMetadata, PlaybackProgressEvent, RemotePlayback};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct RuntimeStatus {
@@ -27,6 +27,13 @@ enum AudioCommand {
     PlayStream {
         url: String,
         station_name: String,
+        respond_to: Sender<Result<(), String>>,
+    },
+    /// Una pista de un servidor remoto (Subsonic): se transmite como la radio,
+    /// pero con los metadatos y la duración que el servidor ya dio, así que la
+    /// barra de progreso y el «suena ahora» dicen la verdad.
+    PlayRemote {
+        track: Box<RemotePlayback>,
         respond_to: Sender<Result<(), String>>,
     },
     Pause {
@@ -155,6 +162,24 @@ impl AudioState {
         self.send(AudioCommand::PlayStream {
             url,
             station_name,
+            respond_to: tx,
+        })?;
+        let response = rx
+            .recv()
+            .map_err(|_| "No se recibió respuesta del hilo de audio".to_string())?;
+
+        if response.is_ok() {
+            self.update_runtime_status(true, false)?;
+        }
+
+        response
+    }
+
+    /// Reproduce una pista de un servidor remoto, con sus metadatos.
+    pub fn play_remote(&self, track: RemotePlayback) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        self.send(AudioCommand::PlayRemote {
+            track: Box::new(track),
             respond_to: tx,
         })?;
         let response = rx
@@ -758,6 +783,38 @@ impl AudioManager {
         Ok(())
     }
 
+    /// Reproduce una pista remota: igual que un stream, pero con los metadatos
+    /// que el servidor ya dio.
+    ///
+    /// La diferencia con la radio es que acá se conoce la duración, así que la
+    /// barra de progreso se llena en vez de correr indefinida, y el «suena ahora»
+    /// lleva el artista y el álbum de verdad —de ahí salen MPRIS, el scrobble y
+    /// la portada— en lugar de «Radio Stream».
+    fn play_remote_blocking(&mut self, track: &RemotePlayback) -> Result<(), String> {
+        self.shutdown_all();
+
+        let playback = self.spawn_playback(&Self::stream_ffmpeg_args(&track.url), self.volume)?;
+        self.current = Some(playback);
+        // La identidad pública como `path`, la URL firmada sólo en `stream_url`:
+        // `current_path` se publica (evento de progreso, MPRIS) y `stream_url`
+        // no —se usa para ffmpeg y para volver a reproducir al reanudar—. Así el
+        // token no cruza a la ventana ni al bus. Ver [`RemotePlayback`].
+        self.current_path = Some(PathBuf::from(&track.public_id));
+        self.stream_url = Some(track.url.clone());
+        self.current_metadata = Some(Arc::new(track.now_playing()));
+        // Una duración de cero se trata como desconocida, igual que en la radio:
+        // la barra corre sin fin en vez de quedar trabada en el cero.
+        self.current_duration = if track.duration_seconds > 0 {
+            Some(Duration::from_secs(track.duration_seconds))
+        } else {
+            None
+        };
+        self.started_at = Some(Instant::now());
+        self.paused_position = Duration::from_secs(0);
+        self.is_paused = false;
+        Ok(())
+    }
+
     fn read_wav_header<R: std::io::Read>(
         reader: &mut std::io::BufReader<R>,
     ) -> Result<(u16, u32), String> {
@@ -1191,6 +1248,7 @@ fn run_audio_loop(
             match command_rx.recv() {
                 Ok(AudioCommand::PlayFile { respond_to, .. })
                 | Ok(AudioCommand::PlayStream { respond_to, .. })
+                | Ok(AudioCommand::PlayRemote { respond_to, .. })
                 | Ok(AudioCommand::Pause { respond_to })
                 | Ok(AudioCommand::Stop { respond_to })
                 | Ok(AudioCommand::Resume { respond_to })
@@ -1235,6 +1293,16 @@ fn run_audio_loop(
             }) => {
                 // Use blocking playback on the audio thread to stream without downloading entire data.
                 let result = manager.play_stream_blocking(&url, &station_name);
+                let _ = respond_to.send(result);
+                publish_snapshot(
+                    &app_handle,
+                    &playback_snapshot,
+                    &mut last_published_track,
+                    manager.progress_snapshot(),
+                );
+            }
+            Ok(AudioCommand::PlayRemote { track, respond_to }) => {
+                let result = manager.play_remote_blocking(&track);
                 let _ = respond_to.send(result);
                 publish_snapshot(
                     &app_handle,
