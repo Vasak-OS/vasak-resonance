@@ -801,7 +801,11 @@ impl AudioManager {
             "-safe",
             "0",
             "-protocol_whitelist",
-            "pipe,http,https,tcp,tls,crypto",
+            // `httpproxy` va para cuando hay `http_proxy` en el entorno: ffmpeg
+            // enruta el http(s) por ese protocolo y, sin él, la radio y las
+            // pistas remotas no suenan detrás de un proxy. `file`/`data` siguen
+            // afuera a propósito.
+            "pipe,http,https,tcp,tls,crypto,httpproxy",
             "-i",
             "pipe:0",
             "-f",
