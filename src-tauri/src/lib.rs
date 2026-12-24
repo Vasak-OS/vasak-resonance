@@ -133,8 +133,8 @@ pub fn run() {
         // primero: lo que se gana adelantándolo —que el segundo proceso salga
         // unos milisegundos antes— no compensa perder el rastro de un pánico
         // ocurrido justo ahí. El pegamento vive en `instancia_unica`.
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            instancia_unica::traer_al_frente_y_reproducir(app, argv);
+        .plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+            instancia_unica::traer_al_frente_y_reproducir(app, argv, std::path::Path::new(&cwd));
         }))
         .plugin(tauri_plugin_vsk_contextual_menu::init())
         .plugin(tauri_plugin_vicons::init())
@@ -170,17 +170,19 @@ pub fn run() {
             // nada y la aplicación no se entera.
             app.manage(discord::DiscordPresence::iniciar());
 
+            // El reproductor vivo, para la cola de `instancia_unica`: desde acá
+            // atiende las rutas que mande cualquier segunda invocación (incluso
+            // una que haya llegado mientras `setup` todavía corría).
+            instancia_unica::registrar_estado(audio_state.clone());
+
             // El audio pasado por argumento en el arranque en frío. Usa el mismo
-            // resolvedor que la segunda instancia (ver `instancia_unica`), así
-            // abrir desde la terminal y abrir con el reproductor ya corriendo se
-            // comportan igual.
-            if let Some(ruta) = instancia_unica::primer_audio(std::env::args().skip(1)) {
-                let audio_clone = audio_state.clone();
-                // En un hilo aparte para no bloquear `setup`: `play_file` encola
-                // en el hilo de audio.
-                std::thread::spawn(move || {
-                    let _ = audio_clone.play_file(ruta, None);
-                });
+            // resolvedor y la misma cola que la segunda instancia (ver
+            // `instancia_unica`), así abrir desde la terminal y abrir con el
+            // reproductor ya corriendo se comportan igual. Las rutas relativas se
+            // resuelven contra el directorio del proceso.
+            let base = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            if let Some(ruta) = instancia_unica::primer_audio(std::env::args().skip(1), &base) {
+                instancia_unica::encolar_reproduccion(ruta);
             }
             Ok(())
         })
