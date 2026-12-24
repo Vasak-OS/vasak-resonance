@@ -1,6 +1,6 @@
 [package]
 name = "vasak-resonance"
-version = "0.12.7"
+version = "0.13.0"
 description = "A Vasak Application (template)"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -47,9 +47,28 @@ discord-rich-presence = "1.1"
 # RustCrypto, que ya está en el árbol por `digest`.
 md-5 = "0.11"
 tauri-plugin-vsk-journal = "2"
+# La sal aleatoria de cada petición a un servidor Subsonic: el token es
+# `md5(contraseña + sal)`, así que la contraseña no viaja nunca y cada token
+# sirve una sola vez. `getrandom` habla directo con el CSPRNG del sistema —es lo
+# que ya usa `ring` por debajo—, sin arrastrar el `rand` entero sólo para esto.
+getrandom = "0.3"
+# Para borrar la contraseña de la memoria en cuanto se usó: viaja del comando al
+# llavero y a la firma de la petición, y nada más. Ya estaba en el árbol por la
+# pila criptográfica.
+zeroize = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
+# La contraseña del servidor de música va al llavero del sistema, nunca a la
+# base ni a la configuración en claro. `keyring` habla el Secret Service estándar
+# que `vasak-keyring` implementa; `sync-secret-service` + `crypto-rust` es la
+# variante bloqueante y de Rust puro —sin OpenSSL ni ninguna biblioteca de
+# sistema nueva—, que es lo que encaja con el resto del backend, que es
+# bloqueante.
+keyring = { version = "3", default-features = false, features = [
+    "sync-secret-service",
+    "crypto-rust",
+] }
 # El icono de la bandeja. Habla StatusNotifierItem directo —es Rust puro sobre
 # zbus, no suma ninguna biblioteca del sistema— y por eso el clic izquierdo
 # llega: libappindicator lo consume para abrir el menú y `activate` no se

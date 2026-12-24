@@ -141,6 +141,32 @@ radios:
 scanning:
   title: Indexing the music library...
   subtitle: Just a moment...
+servers:
+  title: Music server
+  loading: Loading...
+  notConfiguredTitle: No music server is set up
+  notConfiguredHint: Connect your Subsonic or Navidrome server in Settings to listen to your library from here.
+  openSettings: Go to Settings
+  orderLabel: Album order
+  orderAlphabetical: A-Z
+  orderNewest: Newest
+  orderRecent: Recent
+  orderFrequent: Most played
+  orderRandom: Random
+  searchPlaceholder: Album, artist or track
+  empty: The server has no albums to show
+  noResults: No results
+  albumsHeading: Albums
+  songsHeading: Tracks
+  albumIconAlt: Album
+  back: Back
+  loadMore: Load more
+  retry: Retry
+  retrying: Retrying...
+  loadError: "Could not read the server: {0}"
+  searchError: "Could not search the server: {0}"
+  albumError: "Could not open the album: {0}"
+  playError: "Could not play the track: {0}"
 settings:
   eyebrow: Settings
   title: Resonance preferences
@@ -158,6 +184,19 @@ settings:
   lastfmLinkedAs: "Linked as {0}"
   lastfmUnlink: Unlink
   lastfmError: "The account could not be linked: {0}"
+  serverGroup: Music server
+  serverHint: Connect your own Subsonic or Navidrome server to listen to its library. The password is stored in the system keyring.
+  serverUrl: Server address
+  serverUrlPlaceholder: https://music.example.com
+  serverUsername: Username
+  serverPassword: Password
+  serverConnect: Connect
+  serverConnecting: Connecting...
+  serverDisconnect: Disconnect
+  serverConnectedTo: "Connected to {0} as {1}"
+  serverConnectedInfo: "Server {0}, version {1}"
+  serverConnectedUnknown: Connection successful
+  serverError: "Could not connect: {0}"
   restoreDefaults: Restore defaults
   secondsOne: "{0} second"
   secondsOther: "{0} seconds"
@@ -169,6 +208,7 @@ sidebar:
   favorites: Favourites
   playlists: Playlists
   radios: Radios
+  servers: Server
   settings: Settings
   artists: Artists
 sort:

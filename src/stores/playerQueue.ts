@@ -13,11 +13,26 @@
  * veces en la cola y «la otra» no es la que se señaló.
  */
 
+import type { RemoteSong } from '@/services/subsonic.service';
+
 export type QueueEntry = {
 	/** Único mientras dure la sesión; no se persiste ni se muestra. */
 	id: string;
+	/**
+	 * Una ruta de archivo local o, en una entrada remota, la clave
+	 * `subsonic:<id>` de la pista (nunca una ruta de archivo).
+	 */
 	path: string;
+	/** Sólo en las pistas de un servidor: lo que hace falta para reproducirlas. */
+	remote?: RemoteSong;
 };
+
+/** Prefijo de la identidad de una pista de servidor; el backend emite `subsonic:<fuente>:<id>`. */
+export const REMOTE_PATH_PREFIX = 'subsonic:';
+
+/** Si la ruta es la identidad de una pista remota y no un archivo local. */
+export const isRemotePath = (path: string | null | undefined): boolean =>
+	typeof path === 'string' && path.startsWith(REMOTE_PATH_PREFIX);
 
 let lastQueueEntryId = 0;
 
@@ -27,7 +42,17 @@ export const createQueueEntry = (path: string): QueueEntry => {
 	return { id: `queue-${lastQueueEntryId}`, path };
 };
 
+/** Una entrada para una pista de servidor; `path` es una clave, no un archivo. */
+export const createRemoteQueueEntry = (song: RemoteSong): QueueEntry => {
+	const entry = createQueueEntry(`${REMOTE_PATH_PREFIX}${song.id}`);
+	return { ...entry, remote: song };
+};
+
 export const createQueueEntries = (paths: string[]): QueueEntry[] => paths.map(createQueueEntry);
+
+/** Sólo las entradas que se pueden guardar: las remotas son efímeras. */
+export const persistableQueuePaths = (entries: QueueEntry[]): string[] =>
+	entries.filter((entry) => !entry.remote).map((entry) => entry.path);
 
 export const queuePaths = (entries: QueueEntry[]): string[] => entries.map((entry) => entry.path);
 
@@ -91,20 +116,32 @@ export const siguienteRepeticion = (actual: Repeticion): Repeticion =>
  * Toda la regla de repetir y del aleatorio vive acá, como función pura, porque
  * es lo único de esto que se puede equivocar en silencio.
  *
+ * `actual` puede ser la entrada que suena (así «repetir todo» la vuelve a
+ * encolar conservando su parte remota) o sólo su ruta.
+ *
  * `azar` se recibe para poder probarla: la reproducción normal le pasa
  * `Math.random`.
  */
 export function elegirSiguiente(
 	entries: QueueEntry[],
-	actual: string | null,
+	actual: string | QueueEntry | null,
 	repeticion: Repeticion,
 	aleatorio: boolean,
 	azar: () => number = Math.random
-): { siguiente: string | null; cola: QueueEntry[] } {
+): { siguiente: QueueEntry | null; cola: QueueEntry[] } {
+	let actualEntry: QueueEntry | null;
+	if (typeof actual !== 'string') {
+		actualEntry = actual;
+	} else if (actual) {
+		actualEntry = createQueueEntry(actual);
+	} else {
+		actualEntry = null;
+	}
+
 	// Repetir una sola no toca la cola: lo que haya después sigue esperando su
 	// turno para cuando se apague.
-	if (repeticion === 'uno' && actual) {
-		return { siguiente: actual, cola: entries };
+	if (repeticion === 'uno' && actualEntry) {
+		return { siguiente: actualEntry, cola: entries };
 	}
 
 	if (entries.length === 0) {
@@ -119,11 +156,15 @@ export function elegirSiguiente(
 	const cola = entries.filter((_, indice) => indice !== elegida);
 
 	// Repetir todo: la que se va vuelve al final, y así la cola da vueltas.
-	if (repeticion === 'todo' && actual) {
-		cola.push(createQueueEntry(actual));
+	if (repeticion === 'todo' && actualEntry) {
+		cola.push(
+			actualEntry.remote
+				? createRemoteQueueEntry(actualEntry.remote)
+				: createQueueEntry(actualEntry.path)
+		);
 	}
 
-	return { siguiente: siguiente.path, cola };
+	return { siguiente, cola };
 }
 
 /**

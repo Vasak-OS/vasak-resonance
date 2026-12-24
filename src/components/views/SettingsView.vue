@@ -5,9 +5,12 @@ import {
 	AlertMessage,
 	Checkbox,
 	ConfigSection,
+	FormGroup,
 	PageHeader,
+	PasswordField,
 	SettingRow,
 	Slider,
+	TextInput,
 } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, ref } from 'vue';
 import {
@@ -17,6 +20,13 @@ import {
 	startLastfmAuthorization,
 	unlinkLastfm,
 } from '@/services/lastfm.service';
+import {
+	connectSubsonic,
+	disconnectSubsonic,
+	getSubsonicStatus,
+	type ServerInfo,
+	type SubsonicStatus,
+} from '@/services/subsonic.service';
 import { MAX_CROSSFADE_SECONDS, MIN_CROSSFADE_SECONDS, useSettingsStore } from '@/stores/settings';
 import { lastfmStep } from '@/tools/lastfm';
 
@@ -43,10 +53,94 @@ const linkedAs = computed(() =>
 	t('settings.lastfmLinkedAs').replace('{0}', lastfm.value.user ?? '')
 );
 
+const server = ref<SubsonicStatus>({ configured: false, url: '', username: '' });
+const serverUrl = ref('');
+const serverUser = ref('');
+// La contraseña sólo vive en este campo hasta que se manda: se vacía al
+// terminar, salga bien o mal, y nunca se vuelve a mostrar.
+const serverPassword = ref('');
+const serverInfo = ref<ServerInfo | null>(null);
+const serverError = ref<string | null>(null);
+const serverBusy = ref(false);
+
+const serverCanConnect = computed(
+	() =>
+		serverUrl.value.trim() !== '' && serverUser.value.trim() !== '' && serverPassword.value !== ''
+);
+
+const serverConnectedTo = computed(() =>
+	t('settings.serverConnectedTo')
+		.replace('{0}', server.value.url)
+		.replace('{1}', server.value.username)
+);
+
+const serverInfoText = computed(() => {
+	const info = serverInfo.value;
+	if (!info) {
+		return null;
+	}
+	if (!info.type && !info.serverVersion) {
+		return t('settings.serverConnectedUnknown');
+	}
+	return t('settings.serverConnectedInfo')
+		.replace('{0}', info.type || '?')
+		.replace('{1}', info.serverVersion || '?');
+});
+
 onMounted(() => {
 	void settings.load();
 	void reloadLastfm();
+	void reloadServer();
 });
+
+async function reloadServer() {
+	try {
+		// Sin respuesta se queda el estado «sin configurar», que es el de partida.
+		server.value = (await getSubsonicStatus()) ?? server.value;
+	} catch (error) {
+		serverError.value = String(error);
+	}
+}
+
+async function onServerConnect() {
+	if (serverBusy.value || !serverCanConnect.value) {
+		return;
+	}
+
+	serverBusy.value = true;
+	serverError.value = null;
+	try {
+		serverInfo.value = await connectSubsonic(
+			serverUrl.value.trim(),
+			serverUser.value.trim(),
+			serverPassword.value
+		);
+		await reloadServer();
+	} catch (error) {
+		serverInfo.value = null;
+		serverError.value = String(error);
+	} finally {
+		serverPassword.value = '';
+		serverBusy.value = false;
+	}
+}
+
+async function onServerDisconnect() {
+	if (serverBusy.value) {
+		return;
+	}
+
+	serverBusy.value = true;
+	serverError.value = null;
+	try {
+		server.value = await disconnectSubsonic();
+		serverInfo.value = null;
+	} catch (error) {
+		serverError.value = String(error);
+	} finally {
+		serverBusy.value = false;
+	}
+}
 
 async function reloadLastfm() {
 	lastfm.value = await getLastfmStatus();
@@ -204,6 +298,76 @@ const onSeconds = (seconds: number) => {
 
 			<AlertMessage v-if="lastfmError" tone="error" icon="auto">
 				{{ t('settings.lastfmError').replace('{0}', lastfmError) }}
+			</AlertMessage>
+		</ConfigSection>
+		</section>
+
+		<section :aria-label="t('settings.serverGroup')">
+		<ConfigSection :title="t('settings.serverGroup')" :description="t('settings.serverHint')" as="h2" class="gap-3">
+			<div v-if="server.configured" class="flex min-w-0 flex-wrap items-center justify-between gap-4">
+				<div class="min-w-0">
+					<span class="block min-w-0 break-words text-sm text-tx-main">{{ serverConnectedTo }}</span>
+					<span v-if="serverInfoText" class="block text-xs text-tx-muted">{{ serverInfoText }}</span>
+				</div>
+				<ActionButton
+					:label="t('settings.serverDisconnect')"
+					variant="secondary"
+					size="sm"
+					:disabled="serverBusy"
+					@click="onServerDisconnect"
+				/>
+			</div>
+
+			<form v-else class="grid gap-3" @submit.prevent="onServerConnect">
+				<FormGroup :label="t('settings.serverUrl')" variant="eyebrow">
+					<template #default="{ id, describedBy, invalid }">
+						<TextInput
+							:id="id"
+							v-model="serverUrl"
+							type="url"
+							autocomplete="off"
+							:spellcheck="false"
+							:placeholder="t('settings.serverUrlPlaceholder')"
+							:described-by="describedBy"
+							:invalid="invalid"
+							:disabled="serverBusy"
+						/>
+					</template>
+				</FormGroup>
+				<FormGroup :label="t('settings.serverUsername')" variant="eyebrow">
+					<template #default="{ id }">
+						<TextInput
+							:id="id"
+							v-model="serverUser"
+							v-bind="{ autocomplete: 'username' }"
+							:spellcheck="false"
+							:disabled="serverBusy"
+						/>
+					</template>
+				</FormGroup>
+				<FormGroup :label="t('settings.serverPassword')" variant="eyebrow">
+					<template #default="{ id }">
+						<PasswordField
+							:id="id"
+							v-model="serverPassword"
+							v-bind="{ autocomplete: 'current-password' }"
+							:disabled="serverBusy"
+						/>
+					</template>
+				</FormGroup>
+				<div class="flex justify-end">
+					<ActionButton
+						:label="serverBusy ? t('settings.serverConnecting') : t('settings.serverConnect')"
+						size="sm"
+						:loading="serverBusy"
+						:disabled="serverBusy || !serverCanConnect"
+						@click="onServerConnect"
+					/>
+				</div>
+			</form>
+
+			<AlertMessage v-if="serverError" tone="error" icon="auto">
+				{{ t('settings.serverError').replace('{0}', serverError) }}
 			</AlertMessage>
 		</ConfigSection>
 		</section>

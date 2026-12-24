@@ -138,6 +138,32 @@ radios:
 scanning:
   title: Indexando la biblioteca musical...
   subtitle: Esperá un momento...
+servers:
+  title: Servidor de música
+  loading: Cargando...
+  notConfiguredTitle: No hay un servidor de música configurado
+  notConfiguredHint: Conectá tu servidor Subsonic o Navidrome en Ajustes para escuchar tu biblioteca desde acá.
+  openSettings: Ir a Ajustes
+  orderLabel: Orden de los álbumes
+  orderAlphabetical: A-Z
+  orderNewest: Nuevos
+  orderRecent: Recientes
+  orderFrequent: Más escuchados
+  orderRandom: Al azar
+  searchPlaceholder: Álbum, artista o pista
+  empty: El servidor no tiene álbumes para mostrar
+  noResults: Sin resultados
+  albumsHeading: Álbumes
+  songsHeading: Pistas
+  albumIconAlt: Álbum
+  back: Volver
+  loadMore: Cargar más
+  retry: Reintentar
+  retrying: Reintentando...
+  loadError: "No se pudo leer el servidor: {0}"
+  searchError: "No se pudo buscar en el servidor: {0}"
+  albumError: "No se pudo abrir el álbum: {0}"
+  playError: "No se pudo reproducir la pista: {0}"
 settings:
   eyebrow: Ajustes
   title: Preferencias de Resonance
@@ -155,6 +181,19 @@ settings:
   lastfmLinkedAs: "Vinculado como {0}"
   lastfmUnlink: Desvincular
   lastfmError: "No se pudo vincular la cuenta: {0}"
+  serverGroup: Servidor de música
+  serverHint: Conectá un servidor Subsonic o Navidrome propio para escuchar su biblioteca. La contraseña se guarda en el llavero del sistema.
+  serverUrl: Dirección del servidor
+  serverUrlPlaceholder: https://musica.ejemplo.com
+  serverUsername: Usuario
+  serverPassword: Contraseña
+  serverConnect: Conectar
+  serverConnecting: Conectando...
+  serverDisconnect: Desconectar
+  serverConnectedTo: "Conectado a {0} como {1}"
+  serverConnectedInfo: "Servidor {0}, versión {1}"
+  serverConnectedUnknown: Conexión correcta
+  serverError: "No se pudo conectar: {0}"
   restoreDefaults: Restaurar valores por omisión
   secondsOne: "{0} segundo"
   secondsOther: "{0} segundos"
@@ -166,6 +205,7 @@ sidebar:
   favorites: Favoritos
   playlists: Listas
   radios: Radios
+  servers: Servidor
   settings: Ajustes
   artists: Artistas
 sort:
