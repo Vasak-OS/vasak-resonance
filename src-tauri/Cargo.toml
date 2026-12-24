@@ -1,6 +1,6 @@
 [package]
 name = "vasak-resonance"
-version = "0.13.1"
+version = "0.14.1"
 description = "A Vasak Application (template)"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -27,6 +27,10 @@ tauri-plugin-config-manager = "2.13"
 tauri-plugin-i18n-vsk = "2.3.0"
 tauri-plugin-clipboard-manager = "2"
 tauri-plugin-vsk-contextual-menu = "2"
+# Una sola copia de Resonance por sesión: la segunda invocación le entrega sus
+# argumentos a la viva y sale (ver `instancia_unica`). El D-Bus para traer la
+# ventana al frente sale de `zbus`, que ya está abajo para Linux.
+tauri-plugin-single-instance = "2"
 base64 = "0.23"
 rusqlite = { version = "0.40" }
 lofty = "0.21"
