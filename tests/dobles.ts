@@ -8,6 +8,9 @@
 /** Lo que se le pidió al backend, en orden. */
 export const invocaciones: string[] = [];
 
+/** Los argumentos de cada invocación, en el mismo orden que `invocaciones`. */
+export const argumentos: unknown[] = [];
+
 /** Lo que contesta cada comando; por omisión, nada. */
 const respuestas = new Map<string, unknown>([
 	// El almacén de Tauri devuelve `[valor, existe]`. Sin esto la lectura
@@ -37,8 +40,9 @@ export function arreglar(comando: string) {
 	rotos.delete(comando);
 }
 
-export async function invoke(comando: string) {
+export async function invoke(comando: string, args?: unknown) {
 	invocaciones.push(comando);
+	argumentos.push(args);
 	if (rotos.has(comando)) throw new Error(`el backend rechazó ${comando}`);
 	return respuestas.get(comando);
 }

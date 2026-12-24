@@ -10,5 +10,6 @@ pub mod playback;
 pub mod playlists;
 pub mod radio;
 pub mod reveal;
+pub mod subsonic;
 pub mod webkit;
 pub mod window;

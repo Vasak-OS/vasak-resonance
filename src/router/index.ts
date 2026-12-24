@@ -38,6 +38,11 @@ export const router = createRouter({
 					component: () => import('@/components/views/RadiosView.vue'),
 				},
 				{
+					path: 'servers',
+					name: 'servers',
+					component: () => import('@/components/views/ServersView.vue'),
+				},
+				{
 					path: 'settings',
 					name: 'settings',
 					component: () => import('@/components/views/SettingsView.vue'),

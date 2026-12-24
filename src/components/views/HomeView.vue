@@ -239,10 +239,11 @@ const playRandomFiltered = async () => {
 	const paths = list.map((track) => track.path);
 	// Con qué canción arranca lo decide la misma regla que elige cada una de
 	// las siguientes con el aleatorio puesto: una sola forma de sortear.
-	const { siguiente: first } = elegirSiguiente(createQueueEntries(paths), null, 'ninguna', true);
-	if (!first) {
+	const { siguiente } = elegirSiguiente(createQueueEntries(paths), null, 'ninguna', true);
+	if (!siguiente) {
 		return;
 	}
+	const first = siguiente.path;
 
 	await playerStore.playDropped(first);
 	playerStore.enqueuePaths(paths.filter((path) => path !== first));

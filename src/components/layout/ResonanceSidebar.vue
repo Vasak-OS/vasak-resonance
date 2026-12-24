@@ -40,6 +40,7 @@ const sections = computed(() => [
 	{ id: 'favorites', label: t('sidebar.favorites'), icon: 'starred-symbolic' },
 	{ id: 'playlists', label: t('sidebar.playlists'), icon: 'view-list-symbolic' },
 	{ id: 'radios', label: t('sidebar.radios'), icon: 'media-playback-start-symbolic' },
+	{ id: 'servers', label: t('sidebar.servers'), icon: 'network-server-symbolic' },
 	{ id: 'settings', label: t('sidebar.settings'), icon: 'preferences-system-symbolic' },
 ]);
 
