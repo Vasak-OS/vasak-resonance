@@ -614,6 +614,16 @@ impl AudioManager {
         args
     }
 
+    /// Escribe `payload` en la entrada estándar `stdin` del proceso y la cierra
+    /// al salir (su `drop`): ffmpeg ve el EOF del script y recién ahí abre la
+    /// URL. Separado de `spawn_playback` para probar el camino de escritura sin
+    /// ffmpeg real.
+    fn write_stdin_payload(mut stdin: impl std::io::Write, payload: &str) -> Result<(), String> {
+        stdin
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("Error al enviar la entrada a ffmpeg: {e}"))
+    }
+
     /// Spawn ffmpeg with `args`, stream its PCM output through a decoder thread
     /// into a fresh sink, and swap it in. A bounded channel provides backpressure
     /// so ffmpeg is paced to playback speed instead of buffering the whole file;
@@ -631,38 +641,34 @@ impl AudioManager {
         volume: f32,
         stdin_payload: Option<&str>,
     ) -> Result<Playback, String> {
-        let mut command = std::process::Command::new("ffmpeg");
-        command
+        let mut child = std::process::Command::new("ffmpeg")
             .args(args)
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        if stdin_payload.is_some() {
-            command.stdin(std::process::Stdio::piped());
-        }
-        let mut child = command.spawn().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "ffmpeg no está instalado. Instálelo para reproducir audio (ej: sudo pacman -S ffmpeg)".to_string()
+            .stderr(std::process::Stdio::null())
+            .stdin(if stdin_payload.is_some() {
+                std::process::Stdio::piped()
             } else {
-                format!("Error al ejecutar ffmpeg: {e}")
-            }
-        })?;
+                std::process::Stdio::inherit()
+            })
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    "ffmpeg no está instalado. Instálelo para reproducir audio (ej: sudo pacman -S ffmpeg)".to_string()
+                } else {
+                    format!("Error al ejecutar ffmpeg: {e}")
+                }
+            })?;
 
         // La lista de entrada (con la URL firmada) se entrega por stdin y se
         // cierra al toque: `/proc/<pid>/cmdline` sólo muestra `pipe:0`. El
         // script es chico —entra en el buffer de la tubería—, así que la
         // escritura no se traba contra la lectura de stdout de más abajo.
         if let Some(payload) = stdin_payload {
-            use std::io::Write;
-            let mut stdin = child
+            let stdin = child
                 .stdin
                 .take()
                 .ok_or_else(|| "No se pudo obtener stdin de ffmpeg".to_string())?;
-            stdin
-                .write_all(payload.as_bytes())
-                .map_err(|e| format!("Error al enviar la entrada a ffmpeg: {e}"))?;
-            // El `drop` cierra la tubería: ffmpeg ve el EOF del script y recién
-            // ahí abre la URL.
-            drop(stdin);
+            Self::write_stdin_payload(stdin, payload)?;
         }
 
         let stdout = child
@@ -1716,6 +1722,45 @@ mod tests {
             );
         }
         assert!(AudioManager::stream_concat_script("http://h/x?a=b&c=d").is_ok());
+    }
+
+    /// Escritor que siempre falla, para el camino de error de la tubería.
+    struct EscritorRoto;
+
+    impl std::io::Write for EscritorRoto {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "tubería cerrada",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn el_payload_se_escribe_completo_por_la_tuberia_de_stdin() {
+        let payload =
+            AudioManager::stream_concat_script("http://nas/rest/stream?id=7").expect("URL válida");
+        let mut destino: Vec<u8> = Vec::new();
+        assert_eq!(
+            AudioManager::write_stdin_payload(&mut destino, &payload),
+            Ok(())
+        );
+        assert_eq!(destino, payload.as_bytes());
+    }
+
+    #[test]
+    fn un_fallo_al_escribir_el_payload_se_informa_como_error() {
+        let err = AudioManager::write_stdin_payload(EscritorRoto, "ffconcat version 1.0\n")
+            .expect_err("tiene que fallar");
+        assert!(
+            err.contains("Error al enviar la entrada a ffmpeg"),
+            "mensaje inesperado: {err}"
+        );
+        assert!(err.contains("tubería cerrada"), "falta la causa: {err}");
     }
 
     #[test]
