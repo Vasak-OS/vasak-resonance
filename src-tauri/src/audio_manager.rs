@@ -582,6 +582,7 @@ impl AudioManager {
         let playback = self.spawn_playback(
             &Self::file_ffmpeg_args(&canonical_path, target),
             self.volume,
+            None,
         )?;
 
         self.current = Some(playback);
@@ -613,16 +614,42 @@ impl AudioManager {
         args
     }
 
+    /// Escribe `payload` en la entrada estándar `stdin` del proceso y la cierra
+    /// al salir (su `drop`): ffmpeg ve el EOF del script y recién ahí abre la
+    /// URL. Separado de `spawn_playback` para probar el camino de escritura sin
+    /// ffmpeg real.
+    fn write_stdin_payload(mut stdin: impl std::io::Write, payload: &str) -> Result<(), String> {
+        stdin
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("Error al enviar la entrada a ffmpeg: {e}"))
+    }
+
     /// Spawn ffmpeg with `args`, stream its PCM output through a decoder thread
     /// into a fresh sink, and swap it in. A bounded channel provides backpressure
     /// so ffmpeg is paced to playback speed instead of buffering the whole file;
     /// the `streaming_active` flag makes the decoder abortable. Returns the child
     /// and the decoder thread handle.
-    fn spawn_playback(&self, args: &[String], volume: f32) -> Result<Playback, String> {
+    ///
+    /// `stdin_payload`, cuando viene, se escribe en la entrada estándar del
+    /// hijo y se cierra enseguida. Así la lista de entrada de un stream (con la
+    /// URL firmada) viaja por una tubería y no por el argv, donde cualquier
+    /// proceso local la leería en `/proc/<pid>/cmdline`. La reproducción de un
+    /// archivo no lleva payload y deja stdin como estaba.
+    fn spawn_playback(
+        &self,
+        args: &[String],
+        volume: f32,
+        stdin_payload: Option<&str>,
+    ) -> Result<Playback, String> {
         let mut child = std::process::Command::new("ffmpeg")
             .args(args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
+            .stdin(if stdin_payload.is_some() {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::inherit()
+            })
             .spawn()
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
@@ -631,6 +658,18 @@ impl AudioManager {
                     format!("Error al ejecutar ffmpeg: {e}")
                 }
             })?;
+
+        // La lista de entrada (con la URL firmada) se entrega por stdin y se
+        // cierra al toque: `/proc/<pid>/cmdline` sólo muestra `pipe:0`. El
+        // script es chico —entra en el buffer de la tubería—, así que la
+        // escritura no se traba contra la lectura de stdout de más abajo.
+        if let Some(payload) = stdin_payload {
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "No se pudo obtener stdin de ffmpeg".to_string())?;
+            Self::write_stdin_payload(stdin, payload)?;
+        }
 
         let stdout = child
             .stdout
@@ -745,21 +784,30 @@ impl AudioManager {
     }
 
     /// ffmpeg args to pull a live stream to stdout as PCM f32 WAV.
-    fn stream_ffmpeg_args(url: &str) -> Vec<String> {
+    ///
+    /// La URL firmada **no** va acá: en el argv la vería cualquier proceso
+    /// local por `/proc/<pid>/cmdline`. En su lugar ffmpeg lee la lista de
+    /// entrada (el demuxer `concat`) por stdin —`pipe:0`, que `/proc` no
+    /// expone— y es ffmpeg quien abre la URL. La arma
+    /// [`Self::stream_concat_script`]. El `-protocol_whitelist` acota las
+    /// entradas a red y tubería (nada de `file`/`data`), que es lo único que
+    /// `concat` precisa acá.
+    fn stream_ffmpeg_args() -> Vec<String> {
         [
             "-v",
             "quiet",
-            // Tope por lectura/escritura de red (en microsegundos): si el
-            // servidor manda las cabeceras y después deja de mandar audio,
-            // ffmpeg abortaría la lectura en vez de quedarse esperando el
-            // socket. Sin esto, `read_wav_header` bloquearía el hilo de audio y
-            // el loop no podría atender ni `Stop` ni otro `Play`. Va antes de
-            // `-i` porque es una opción de entrada. Cubre también la radio y la
-            // reanudación, que comparten estos argumentos.
-            "-rw_timeout",
-            "15000000",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-protocol_whitelist",
+            // `httpproxy` va para cuando hay `http_proxy` en el entorno: ffmpeg
+            // enruta el http(s) por ese protocolo y, sin él, la radio y las
+            // pistas remotas no suenan detrás de un proxy. `file`/`data` siguen
+            // afuera a propósito.
+            "pipe,http,https,tcp,tls,crypto,httpproxy",
             "-i",
-            url,
+            "pipe:0",
             "-f",
             "wav",
             "-acodec",
@@ -771,10 +819,42 @@ impl AudioManager {
         .collect()
     }
 
+    /// Script del demuxer `concat` que se le pasa a ffmpeg por stdin para
+    /// reproducir `url` sin que la URL toque el argv.
+    ///
+    /// El `rw_timeout` (tope de lectura/escritura de red, en microsegundos) va
+    /// como directiva `option` **de la entrada**, no en el argv: a través de
+    /// `concat` las opciones del argv no llegan a la conexión http anidada,
+    /// pero la directiva `option` sí. Sin esto, un servidor que manda las
+    /// cabeceras y después se calla trabaría `read_wav_header` en el hilo de
+    /// audio y el loop no podría atender ni `Stop` ni otro `Play`. Cubre radio,
+    /// reanudación y pista remota, que comparten este camino.
+    ///
+    /// La URL se encierra en comillas simples y cada `'` se escapa como
+    /// `'\''`, como pide el tokenizador de `concat`, para que una URL con
+    /// comillas no pueda cortar la línea ni inyectar directivas.
+    ///
+    /// El script de `concat` es por líneas: un carácter de control en la URL
+    /// —un salto de línea o un retorno de carro— abriría una línea nueva y
+    /// dejaría inyectar directivas (`option`, u otro `file` con otro
+    /// protocolo), que las comillas no frenan. Una URL válida nunca los lleva
+    /// (van percent-encoded), así que se rechaza de plano (fail closed).
+    fn stream_concat_script(url: &str) -> Result<String, String> {
+        if url.chars().any(char::is_control) {
+            return Err("La URL del stream tiene caracteres de control inválidos".to_string());
+        }
+        let escaped = url.replace('\'', "'\\''");
+        Ok(format!(
+            "ffconcat version 1.0\nfile '{escaped}'\noption rw_timeout 15000000\n"
+        ))
+    }
+
     fn play_stream_blocking(&mut self, url: &str, station_name: &str) -> Result<(), String> {
         self.shutdown_all();
 
-        let playback = self.spawn_playback(&Self::stream_ffmpeg_args(url), self.volume)?;
+        let script = Self::stream_concat_script(url)?;
+        let playback =
+            self.spawn_playback(&Self::stream_ffmpeg_args(), self.volume, Some(&script))?;
         self.current = Some(playback);
         // The URL stands in for the path so the transport controls, the
         // play/pause state and the events all recognise that something is
@@ -811,7 +891,9 @@ impl AudioManager {
     fn play_remote_blocking(&mut self, track: &RemotePlayback) -> Result<(), String> {
         self.shutdown_all();
 
-        let playback = self.spawn_playback(&Self::stream_ffmpeg_args(&track.url), self.volume)?;
+        let script = Self::stream_concat_script(&track.url)?;
+        let playback =
+            self.spawn_playback(&Self::stream_ffmpeg_args(), self.volume, Some(&script))?;
         self.current = Some(playback);
         // La identidad pública va en `current_path` (se publica: progreso, MPRIS).
         // La URL firmada ya cumplió al lanzar ffmpeg y **no se guarda**: así el
@@ -937,7 +1019,9 @@ impl AudioManager {
         // a station is live anyway — the listener wants what is on air now.
         if let Some(url) = self.stream_url.clone() {
             self.shutdown_all();
-            let playback = self.spawn_playback(&Self::stream_ffmpeg_args(&url), self.volume)?;
+            let script = Self::stream_concat_script(&url)?;
+            let playback =
+                self.spawn_playback(&Self::stream_ffmpeg_args(), self.volume, Some(&script))?;
             self.current = Some(playback);
         } else if let Some(playback) = self.current.as_ref() {
             playback.sink.play();
@@ -990,7 +1074,8 @@ impl AudioManager {
         // Seeking redefines where the track is, so a fade that was triggered by
         // the old position no longer means anything.
         self.shutdown_all();
-        let playback = self.spawn_playback(&Self::file_ffmpeg_args(&path, target), self.volume)?;
+        let playback =
+            self.spawn_playback(&Self::file_ffmpeg_args(&path, target), self.volume, None)?;
         let sink_paused = was_paused;
         if sink_paused {
             playback.sink.pause();
@@ -1115,7 +1200,8 @@ impl AudioManager {
 
         // The incoming track starts silent and is raised by the ramp; starting
         // at full volume is the "spike" the acceptance criteria rule out.
-        let playback = match self.spawn_playback(&Self::file_ffmpeg_args(&next_path, 0), 0.0) {
+        let playback = match self.spawn_playback(&Self::file_ffmpeg_args(&next_path, 0), 0.0, None)
+        {
             Ok(playback) => playback,
             Err(_) => {
                 // ffmpeg refused this file. Let the current track finish and
@@ -1530,16 +1616,179 @@ mod tests {
     }
 
     #[test]
-    fn el_stream_de_ffmpeg_lleva_rw_timeout_antes_de_la_entrada() {
-        let args = AudioManager::stream_ffmpeg_args("http://nas/stream");
-        let timeout = args
-            .iter()
-            .position(|a| a == "-rw_timeout")
-            .expect("falta -rw_timeout");
-        assert_eq!(args[timeout + 1], "15000000");
+    fn el_stream_de_ffmpeg_lee_la_entrada_por_la_tuberia() {
+        // La entrada de un stream es el demuxer `concat` leído de stdin
+        // (`pipe:0`); la URL firmada ya no va en el argv, sino en el script que
+        // se escribe por la tubería. Ver `stream_concat_script`.
+        let args = AudioManager::stream_ffmpeg_args();
         let entrada = args.iter().position(|a| a == "-i").expect("falta -i");
-        assert!(timeout < entrada, "-rw_timeout tiene que ir antes de -i");
-        assert_eq!(args[entrada + 1], "http://nas/stream");
+        assert_eq!(args[entrada + 1], "pipe:0");
+        let concat = args
+            .iter()
+            .position(|a| a == "concat")
+            .expect("falta concat");
+        assert!(concat < entrada, "`-f concat` tiene que ir antes de `-i`");
+    }
+
+    #[test]
+    fn el_script_de_concat_mantiene_el_rw_timeout() {
+        // El tope de red (que antes iba en el argv como `-rw_timeout`) ahora
+        // viaja como directiva `option` de la entrada, porque a través de
+        // `concat` las opciones del argv no llegan a la conexión http anidada.
+        let script = AudioManager::stream_concat_script("http://nas/stream").expect("URL válida");
+        assert!(
+            script.contains("option rw_timeout 15000000"),
+            "el script tiene que conservar el rw_timeout: {script}"
+        );
+    }
+
+    const URL_FIRMADA: &str = "http://nas/rest/stream?id=7&u=joaco&t=9f8a7b6c5d4e&s=aB3xZ";
+
+    /// Reproduce el armado viejo (antes del fix de #106): la URL firmada iba
+    /// como valor de `-i` en el argv. Sólo existe acá, como contraste: es lo
+    /// que la prueba de abajo rechaza.
+    fn stream_ffmpeg_args_viejo(url: &str) -> Vec<String> {
+        [
+            "-v",
+            "quiet",
+            "-i",
+            url,
+            "-f",
+            "wav",
+            "-acodec",
+            "pcm_f32le",
+            "pipe:1",
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn el_argv_de_ffmpeg_no_filtra_la_url_firmada_ni_sus_credenciales() {
+        // Regresión de #106: cualquier proceso local lee el argv por
+        // `/proc/<pid>/cmdline`. Con el armado viejo la URL (con `u`, `t` y
+        // `s` de Subsonic) iba en `-i`, y esta prueba fallaba; ahora el argv no
+        // lleva nada de la URL.
+        let viejo = stream_ffmpeg_args_viejo(URL_FIRMADA);
+        assert!(
+            viejo.iter().any(|a| a.contains("t=9f8a7b6c5d4e")),
+            "contraste: el armado viejo sí filtraba el token"
+        );
+
+        let args = AudioManager::stream_ffmpeg_args();
+        for secreto in [URL_FIRMADA, "9f8a7b6c5d4e", "aB3xZ", "joaco", "http://nas"] {
+            assert!(
+                !args.iter().any(|a| a.contains(secreto)),
+                "el argv no puede llevar `{secreto}`: {args:?}"
+            );
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains("://") && !a.starts_with("pipe")),
+            "ningún argumento debe ser una URL: {args:?}"
+        );
+    }
+
+    #[test]
+    fn el_script_de_concat_lleva_la_url_exacta_por_stdin() {
+        let script = AudioManager::stream_concat_script(URL_FIRMADA).expect("URL válida");
+        assert!(
+            script.contains(&format!("file '{URL_FIRMADA}'\n")),
+            "la URL tiene que ir completa dentro de `file '...'`: {script}"
+        );
+        assert!(script.starts_with("ffconcat version 1.0\n"));
+        assert!(script.contains("option rw_timeout 15000000"));
+    }
+
+    /// Armado viejo del script (antes de rechazar caracteres de control): sólo
+    /// escapaba la comilla. Existe acá como contraste de la inyección.
+    fn stream_concat_script_sin_chequeo(url: &str) -> String {
+        let escaped = url.replace('\'', "'\\''");
+        format!("ffconcat version 1.0\nfile '{escaped}'\noption rw_timeout 15000000\n")
+    }
+
+    #[test]
+    fn una_url_con_salto_de_linea_se_rechaza_y_no_inyecta_directivas() {
+        // Contraste: sin el chequeo, un `\n` abre una línea `file` extra.
+        let atacante = "http://h/x\nfile 'otra'";
+        let viejo = stream_concat_script_sin_chequeo(atacante);
+        assert!(
+            viejo.lines().filter(|l| l.starts_with("file ")).count() > 1,
+            "contraste: el armado viejo inyectaba una segunda línea file: {viejo}"
+        );
+
+        for url in [atacante, "http://h/x\rfile 'otra'", "http://h/x\0y"] {
+            assert!(
+                AudioManager::stream_concat_script(url).is_err(),
+                "tiene que rechazar la URL con caracteres de control: {url:?}"
+            );
+        }
+        assert!(AudioManager::stream_concat_script("http://h/x?a=b&c=d").is_ok());
+    }
+
+    /// Escritor que siempre falla, para el camino de error de la tubería.
+    struct EscritorRoto;
+
+    impl std::io::Write for EscritorRoto {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "tubería cerrada",
+            ))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn el_payload_se_escribe_completo_por_la_tuberia_de_stdin() {
+        let payload =
+            AudioManager::stream_concat_script("http://nas/rest/stream?id=7").expect("URL válida");
+        let mut destino: Vec<u8> = Vec::new();
+        assert_eq!(
+            AudioManager::write_stdin_payload(&mut destino, &payload),
+            Ok(())
+        );
+        assert_eq!(destino, payload.as_bytes());
+    }
+
+    #[test]
+    fn un_fallo_al_escribir_el_payload_se_informa_como_error() {
+        let err = AudioManager::write_stdin_payload(EscritorRoto, "ffconcat version 1.0\n")
+            .expect_err("tiene que fallar");
+        assert!(
+            err.contains("Error al enviar la entrada a ffmpeg"),
+            "mensaje inesperado: {err}"
+        );
+        assert!(err.contains("tubería cerrada"), "falta la causa: {err}");
+    }
+
+    #[test]
+    fn una_comilla_en_la_url_se_escapa_y_no_inyecta_lineas() {
+        let script = AudioManager::stream_concat_script("http://nas/rest/stream?u=o'brien")
+            .expect("URL válida");
+        assert!(
+            script.contains(r"file 'http://nas/rest/stream?u=o'\''brien'"),
+            "la comilla tiene que escaparse como '\\'': {script}"
+        );
+        let lineas: Vec<&str> = script.lines().collect();
+        assert_eq!(lineas.len(), 3, "sólo tres líneas: {lineas:?}");
+        assert_eq!(
+            lineas
+                .iter()
+                .filter(|l| l.starts_with("ffconcat version 1.0"))
+                .count(),
+            1
+        );
+        assert_eq!(lineas.iter().filter(|l| l.starts_with("file ")).count(), 1);
+        assert_eq!(
+            lineas.iter().filter(|l| l.starts_with("option ")).count(),
+            1
+        );
     }
 
     #[test]
