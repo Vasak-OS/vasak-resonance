@@ -2159,4 +2159,82 @@ mod tests {
         // Repetirlo no entra en pánico aunque `kill` falle.
         reap_child(&mut child);
     }
+
+    #[test]
+    fn la_pista_remota_reconecta_tras_una_pausa_larga() {
+        let script =
+            AudioManager::remote_concat_script("http://nas/rest/stream?id=7").expect("URL válida");
+
+        assert!(script.contains("option reconnect 1\n"));
+        assert!(script.contains("option reconnect_streamed 1\n"));
+        assert!(script.contains("option reconnect_delay_max 2\n"));
+        // Conserva lo de siempre: la URL y el tiempo de espera de lectura.
+        assert!(script.contains("file 'http://nas/rest/stream?id=7'"));
+        assert!(script.contains("option rw_timeout 15000000"));
+    }
+
+    #[test]
+    fn la_radio_no_reconecta() {
+        // Una radio en vivo no se retoma desde un offset: reconectar la dejaría
+        // reintentando en vez de avisar el corte.
+        let script = AudioManager::stream_concat_script("http://radio/live").expect("URL válida");
+
+        assert!(!script.contains("reconnect"));
+        assert!(script.contains("option rw_timeout 15000000"));
+    }
+
+    #[test]
+    fn la_pista_remota_rechaza_los_caracteres_de_control_como_la_radio() {
+        for url in [
+            "http://h/x\nfile 'file:///etc/passwd'",
+            "http://h/x\roption x 1",
+        ] {
+            assert!(
+                AudioManager::remote_concat_script(url).is_err(),
+                "tenía que rechazar {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn una_remota_cortada_a_mitad_es_un_corte() {
+        let dur = Some(Duration::from_secs(180));
+        assert!(es_corte_remoto(true, Duration::from_secs(60), dur));
+    }
+
+    #[test]
+    fn una_remota_que_llego_al_final_no_es_un_corte() {
+        let dur = Some(Duration::from_secs(180));
+        assert!(!es_corte_remoto(true, Duration::from_secs(178), dur));
+        assert!(!es_corte_remoto(true, Duration::from_secs(180), dur));
+    }
+
+    #[test]
+    fn una_pista_local_nunca_es_un_corte_remoto() {
+        let dur = Some(Duration::from_secs(180));
+        assert!(!es_corte_remoto(false, Duration::from_secs(60), dur));
+    }
+
+    #[test]
+    fn sin_duracion_conocida_no_es_un_corte() {
+        // Una radio no tiene final: no se puede saber si se cortó antes de él.
+        assert!(!es_corte_remoto(true, Duration::from_secs(60), None));
+    }
+
+    #[test]
+    fn una_pista_muy_corta_no_es_un_corte() {
+        for segundos in [0, 3, 5] {
+            let dur = Some(Duration::from_secs(segundos));
+            assert!(!es_corte_remoto(true, Duration::ZERO, dur));
+        }
+    }
+
+    #[test]
+    fn el_borde_de_la_tolerancia_cuenta_como_final() {
+        let dur = Some(Duration::from_secs(180));
+        // position + 5 s == duración: dentro de la tolerancia.
+        assert!(!es_corte_remoto(true, Duration::from_secs(175), dur));
+        // Un segundo más lejos del final: ya es un corte.
+        assert!(es_corte_remoto(true, Duration::from_secs(174), dur));
+    }
 }
