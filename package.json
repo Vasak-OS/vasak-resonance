@@ -1,7 +1,7 @@
 {
   "name": "vasak-resonance",
   "private": true,
-  "version": "0.14.2",
+  "version": "0.14.3",
   "sideEffects": false,
   "type": "module",
   "scripts": {
@@ -32,12 +32,12 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
-    "@happy-dom/global-registrator": "^20.14.6",
+    "@happy-dom/global-registrator": "^21.0.4",
     "@tauri-apps/cli": "~2.12.6",
     "@types/node": "^26.6.12",
     "@vitejs/plugin-vue": "^6.1.2",
     "@vue/test-utils": "^2.6.0",
-    "happy-dom": "^20.14.6",
+    "happy-dom": "^21.0.4",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
     "vite": "^8.4.6",
