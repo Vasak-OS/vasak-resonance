@@ -127,6 +127,9 @@ const bars = computed(() => {
 	     márgenes negativos le devuelven a la barra el alto de antes (medido en
 	     el banco: 204 píxeles la barra entera) sin achicar dónde se puede
 	     apretar. -->
+	<!-- En una pista de servidor (remota) el salto todavía no es posible —llega
+	     por una tubería, no hay de dónde re-pedir desde un offset—, así que la
+	     barra va deshabilitada en vez de aceptar el arrastre y devolver un error. -->
 	<Slider
 		v-if="totalDuration > 0"
 		class="-mt-0.5 -mb-[3px] w-full"
@@ -135,6 +138,7 @@ const bars = computed(() => {
 		:max="totalDuration"
 		:label="t('player.seek')"
 		:value-text="seekValueText"
+		:disabled="playerStore.isRemote"
 		@update:model-value="onSliderInput"
 		@change="onSliderChange"
 	/>

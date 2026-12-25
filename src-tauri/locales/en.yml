@@ -99,6 +99,7 @@ player:
   pauseError: "Playback could not be paused: {0}"
   resumeError: "Playback could not be resumed: {0}"
   seekError: "Playback could not be moved: {0}"
+  remoteInterrupted: The connection to the music server dropped, so the song stopped before the end.
   volumeError: "The volume could not be changed: {0}"
   stopError: "Playback could not be stopped: {0}"
 playlists:

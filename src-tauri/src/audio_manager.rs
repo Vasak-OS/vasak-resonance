@@ -95,6 +95,37 @@ const IDLE_TICK: Duration = Duration::from_millis(500);
 /// smooth to the ear and still nothing next to the cost of decoding.
 const FADE_TICK: Duration = Duration::from_millis(25);
 
+/// Margen por debajo de la duración conocida para tomar el fin de una pista
+/// remota como un corte de red y no como un fin normal.
+///
+/// Absorbe el desfase habitual entre la duración que declara el servidor y lo
+/// que de verdad dura el audio (metadatos redondeados, un par de cuadros de
+/// más o de menos): una pista que terminó a menos de esto del final se cuenta
+/// como terminada; una que quedó más corta, como cortada. Ver
+/// [`es_corte_remoto`].
+const TOLERANCIA_CORTE: Duration = Duration::from_secs(5);
+
+/// Si una pista remota terminó por un corte de red en vez de llegar al final.
+///
+/// Una pista remota llega por una tubería de ffmpeg; cuando ffmpeg sale, el
+/// sink se vacía y el bucle la da por terminada. Pero el código de salida de
+/// ffmpeg no distingue el fin normal del corte: al escribir a una tubería el
+/// multiplexor cierra bien lo que alcanzó y ffmpeg sale con cero igual (se
+/// verificó con ffmpeg 9.1). La señal fiable es la posición: una pista remota
+/// de duración conocida que se cortó dejó de sonar mucho antes del final.
+///
+/// Sólo aplica a pistas remotas de duración conocida (`is_remote`): una radio
+/// no tiene final, y un archivo local no se corta por red. `reconnect`
+/// (ver [`AudioManager::remote_concat_script`]) ya retoma los cortes
+/// recuperables; esto atrapa los que no —el servidor que se fue, o un stream
+/// transcodificado sin `Range` que no se puede retomar—.
+fn es_corte_remoto(is_remote: bool, position: Duration, duration: Option<Duration>) -> bool {
+    match duration {
+        Some(dur) if is_remote && dur > TOLERANCIA_CORTE => position + TOLERANCIA_CORTE < dur,
+        _ => false,
+    }
+}
+
 /// Escribe una línea de diagnóstico si `VASAK_RESONANCE_TRACE` está puesta.
 fn traza(mensaje: &str) {
     if std::env::var_os("VASAK_RESONANCE_TRACE").is_none() {
@@ -907,6 +938,34 @@ impl AudioManager {
         ))
     }
 
+    /// Como [`Self::stream_concat_script`], pero con reconexión automática, para
+    /// una pista remota.
+    ///
+    /// Una pista remota pausada deja la conexión http ociosa: el sink frena a
+    /// ffmpeg por contrapresión, ffmpeg deja de leer del socket, y un proxy
+    /// inverso (`proxy_read_timeout`/`proxy_send_timeout` de nginx) o el propio
+    /// servidor pueden cerrarla. Al reanudar, ffmpeg leía EOF y la pista se daba
+    /// por terminada antes de tiempo. `reconnect` hace que ffmpeg vuelva a pedir
+    /// desde el byte donde quedó (una petición con `Range`) en vez de rendirse.
+    ///
+    /// Esto **sirve cuando el servidor respeta `Range`** —que es el caso normal
+    /// de Subsonic/Navidrome, que entregan el archivo original sin transcodificar
+    /// cuando no se pide un formato—. Con un stream transcodificado en vivo (sin
+    /// `Range`) ffmpeg no puede retomar desde el offset; ahí el corte lo detecta
+    /// [`Self::fue_corte_remoto`]. `reconnect_delay_max` acota cuánto reintenta
+    /// contra un servidor caído antes de rendirse, para que el corte se avise
+    /// pronto en vez de colgar el reintento hasta el tope por omisión (120 s).
+    ///
+    /// Las directivas van como `option` **de la entrada**, no en el argv: a
+    /// través de `concat` las opciones del argv no llegan a la conexión http
+    /// anidada, pero la directiva `option` sí (verificado con ffmpeg 9.1).
+    fn remote_concat_script(url: &str) -> Result<String, String> {
+        let base = Self::stream_concat_script(url)?;
+        Ok(format!(
+            "{base}option reconnect 1\noption reconnect_streamed 1\noption reconnect_delay_max 2\n"
+        ))
+    }
+
     fn play_stream_blocking(&mut self, url: &str, station_name: &str) -> Result<(), String> {
         self.shutdown_all();
 
@@ -949,7 +1008,7 @@ impl AudioManager {
     fn play_remote_blocking(&mut self, track: &RemotePlayback) -> Result<(), String> {
         self.shutdown_all();
 
-        let script = Self::stream_concat_script(&track.url)?;
+        let script = Self::remote_concat_script(&track.url)?;
         let playback =
             self.spawn_playback(&Self::stream_ffmpeg_args(), self.volume, Some(&script))?;
         self.current = Some(playback);
@@ -1381,6 +1440,18 @@ impl AudioManager {
         }
     }
 
+    /// Si la pista que acaba de terminar se cortó por red en vez de llegar al
+    /// final. Sólo tiene sentido llamarla cuando [`Self::track_finished`] dio
+    /// `true`, y antes de `stop` (que borra la duración y la bandera). Ver
+    /// [`es_corte_remoto`].
+    fn fue_corte_remoto(&self) -> bool {
+        es_corte_remoto(
+            self.is_remote_stream,
+            self.current_position_duration(),
+            self.current_duration,
+        )
+    }
+
     fn current_position_duration(&self) -> Duration {
         let mut position = self.paused_position;
 
@@ -1585,8 +1656,18 @@ fn run_audio_loop(
                         .current_path
                         .as_ref()
                         .map(|path| path.to_string_lossy().to_string());
+                    // Se mira antes de `stop`, que borra la duración y la
+                    // bandera de remota de las que depende la decisión.
+                    let corte = manager.fue_corte_remoto();
                     let _ = manager.stop();
-                    let _ = app_handle.emit("audio-track-finished", finished);
+                    if corte {
+                        // Una pista remota que se cortó a mitad: se avisa en vez
+                        // de pasar como si hubiera terminado, para que la ventana
+                        // no avance la cola como en un fin normal.
+                        let _ = app_handle.emit("audio-track-interrupted", finished);
+                    } else {
+                        let _ = app_handle.emit("audio-track-finished", finished);
+                    }
                 }
 
                 publish_snapshot(
