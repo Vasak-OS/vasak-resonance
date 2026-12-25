@@ -14,6 +14,8 @@
 //! `cfg(target_os = "linux")`, con un apunte para los demás sistemas que deja
 //! compilar sin él. En la práctica la aplicación es de Linux, y el CI también.
 
+use std::sync::Mutex;
+
 use zeroize::Zeroizing;
 
 use crate::db::{get_database_path, get_setting, open_database, set_setting};
@@ -100,7 +102,35 @@ fn recuperacion_tras_fallo(
     }
 }
 
+/// Un candado de proceso que serializa las operaciones que modifican el servidor
+/// guardado (`save_connection` y `forget`). Cada comando de Connect corre en su
+/// propio hilo (`spawn_blocking`), así que dos peticiones concurrentes podían
+/// entrelazar su ciclo leer-modificar-escribir sobre la base y el llavero: la
+/// limpieza vieja de una —que borra la entrada del servidor anterior, indexada
+/// sólo por la dirección— llegaba a correr después de que la otra ya había vuelto
+/// a guardar ese mismo servidor, y le borraba la contraseña nueva. Serializadas,
+/// cada operación corre entera —incluida su limpieza— antes de que empiece la
+/// siguiente, así que ninguna limpieza queda desactualizada (#109).
+static CANDADO_STORE: Mutex<()> = Mutex::new(());
+
+/// Corre `trabajo` con el candado del store tomado. Tolera el envenenamiento: si
+/// una operación anterior entró en pánico, recupera el guard igual —cada
+/// operación relee el estado desde cero, así que no hay un invariante en memoria
+/// que proteger— en vez de propagar el `PoisonError`.
+fn con_candado_de_store<T>(trabajo: impl FnOnce() -> T) -> T {
+    let _guard = CANDADO_STORE
+        .lock()
+        .unwrap_or_else(|envenenado| envenenado.into_inner());
+    trabajo()
+}
+
+/// Serializada bajo [`CANDADO_STORE`] para que su limpieza final no pise la
+/// contraseña de otra escritura concurrente (#109).
 pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> {
+    con_candado_de_store(|| guardar_conexion(conn, password))
+}
+
+fn guardar_conexion(conn: &Connection, password: &str) -> Result<(), String> {
     let db_path = get_database_path()?;
     let db = open_database(&db_path)?;
 
@@ -193,7 +223,13 @@ pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> 
 }
 
 /// Olvida el servidor: borra la contraseña del llavero y vacía la configuración.
+/// Serializada bajo [`CANDADO_STORE`], como `save_connection`, para no entrelazar
+/// su ciclo leer-modificar-escribir con el de una conexión concurrente (#109).
 pub fn forget() -> Result<(), String> {
+    con_candado_de_store(olvidar)
+}
+
+fn olvidar() -> Result<(), String> {
     let db_path = get_database_path()?;
     let db = open_database(&db_path)?;
     let url = get_setting(&db, CLAVE_URL).unwrap_or_default();
@@ -359,5 +395,61 @@ mod pruebas {
                 "({mismo}, {previa}) tendría que borrar"
             );
         }
+    }
+
+    #[test]
+    fn dos_operaciones_del_store_nunca_corren_a_la_vez() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let activos = Arc::new(AtomicUsize::new(0));
+        let maximo = Arc::new(AtomicUsize::new(0));
+        let arranque = Arc::new(Barrier::new(2));
+        // El segundo hilo avisa por acá que ya está adentro del trabajo.
+        let (avisa_segundo, espera_primero) = mpsc::channel::<()>();
+
+        let primero = {
+            let (activos, maximo, arranque) = (activos.clone(), maximo.clone(), arranque.clone());
+            std::thread::spawn(move || {
+                arranque.wait();
+                con_candado_de_store(|| {
+                    let ahora = activos.fetch_add(1, Ordering::SeqCst) + 1;
+                    maximo.fetch_max(ahora, Ordering::SeqCst);
+                    // Sin candado el segundo entra y avisa al instante. Con
+                    // candado no puede avisar mientras este hilo lo tenga, así
+                    // que el tiempo vence: el resultado es el mismo siempre.
+                    let _ = espera_primero.recv_timeout(Duration::from_secs(2));
+                    activos.fetch_sub(1, Ordering::SeqCst);
+                });
+            })
+        };
+        let segundo = {
+            let (activos, maximo, arranque) = (activos.clone(), maximo.clone(), arranque.clone());
+            std::thread::spawn(move || {
+                arranque.wait();
+                con_candado_de_store(|| {
+                    let ahora = activos.fetch_add(1, Ordering::SeqCst) + 1;
+                    maximo.fetch_max(ahora, Ordering::SeqCst);
+                    let _ = avisa_segundo.send(());
+                    activos.fetch_sub(1, Ordering::SeqCst);
+                });
+            })
+        };
+        primero.join().unwrap();
+        segundo.join().unwrap();
+
+        assert_eq!(
+            maximo.load(Ordering::SeqCst),
+            1,
+            "dos operaciones del store corrieron a la vez: la limpieza de una puede pisar la contraseña de la otra (#109)"
+        );
+    }
+
+    #[test]
+    fn el_candado_del_store_sigue_andando_tras_un_panico() {
+        let _ = std::thread::spawn(|| con_candado_de_store(|| panic!("pánico a propósito"))).join();
+        assert_eq!(con_candado_de_store(|| 7), 7);
     }
 }

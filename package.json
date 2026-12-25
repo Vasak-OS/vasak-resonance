@@ -1,7 +1,7 @@
 {
   "name": "vasak-resonance",
   "private": true,
-  "version": "0.14.1",
+  "version": "0.14.2",
   "sideEffects": false,
   "type": "module",
   "scripts": {
@@ -27,7 +27,7 @@
     "@vasakgroup/vue-libvasak": "^2.24.1",
     "pinia": "^3.0.4",
     "vue": "^3.5.48",
-    "vue-router": "^5.7.6",
+    "vue-router": "^5.7.7",
     "vue-virtual-scroller": "^2.0.1"
   },
   "devDependencies": {
