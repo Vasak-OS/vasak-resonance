@@ -400,39 +400,40 @@ mod pruebas {
     #[test]
     fn dos_operaciones_del_store_nunca_corren_a_la_vez() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-        use std::sync::{Arc, Barrier};
+        use std::sync::{mpsc, Arc};
         use std::time::Duration;
 
         let activos = Arc::new(AtomicUsize::new(0));
         let maximo = Arc::new(AtomicUsize::new(0));
-        let arranque = Arc::new(Barrier::new(2));
-        // El segundo hilo avisa por acá que ya está adentro del trabajo.
-        let (avisa_segundo, espera_primero) = mpsc::channel::<()>();
+        let (tx_handshake, rx_handshake) = mpsc::channel::<()>();
+        let (tx_release, rx_release) = mpsc::channel::<()>();
 
         let primero = {
-            let (activos, maximo, arranque) = (activos.clone(), maximo.clone(), arranque.clone());
+            let (activos, maximo) = (activos.clone(), maximo.clone());
             std::thread::spawn(move || {
-                arranque.wait();
                 con_candado_de_store(|| {
                     let ahora = activos.fetch_add(1, Ordering::SeqCst) + 1;
                     maximo.fetch_max(ahora, Ordering::SeqCst);
-                    // Sin candado el segundo entra y avisa al instante. Con
-                    // candado no puede avisar mientras este hilo lo tenga, así
-                    // que el tiempo vence: el resultado es el mismo siempre.
-                    let _ = espera_primero.recv_timeout(Duration::from_secs(2));
+                    // "Estoy adentro, con el candado."
+                    tx_handshake.send(()).unwrap();
+                    // Sólo vence si el segundo quedó bloqueado en el candado
+                    // (serializado); sin candado el segundo lo libera al instante.
+                    let _ = rx_release.recv_timeout(Duration::from_secs(2));
                     activos.fetch_sub(1, Ordering::SeqCst);
                 });
             })
         };
+
+        // El segundo arranca recién cuando el primero ya está adentro.
+        rx_handshake.recv().unwrap();
+
         let segundo = {
-            let (activos, maximo, arranque) = (activos.clone(), maximo.clone(), arranque.clone());
+            let (activos, maximo) = (activos.clone(), maximo.clone());
             std::thread::spawn(move || {
-                arranque.wait();
                 con_candado_de_store(|| {
                     let ahora = activos.fetch_add(1, Ordering::SeqCst) + 1;
                     maximo.fetch_max(ahora, Ordering::SeqCst);
-                    let _ = avisa_segundo.send(());
+                    let _ = tx_release.send(());
                     activos.fetch_sub(1, Ordering::SeqCst);
                 });
             })
