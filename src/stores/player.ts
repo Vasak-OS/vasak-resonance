@@ -76,6 +76,7 @@ export const usePlayerStore = defineStore('player', () => {
 	let globalBadgeTimeout: number | null = null;
 	let unlistenProgress: UnlistenFn | null = null;
 	let unlistenTrackFinished: UnlistenFn | null = null;
+	let unlistenTrackInterrupted: UnlistenFn | null = null;
 	let unlistenCrossfade: UnlistenFn | null = null;
 	let unlistenMprisNext: UnlistenFn | null = null;
 	let unlistenMprisPrevious: UnlistenFn | null = null;
@@ -119,6 +120,11 @@ export const usePlayerStore = defineStore('player', () => {
 		const path = currentPath.value ?? currentTrack.value?.path ?? '';
 		return path.startsWith('http://') || path.startsWith('https://');
 	});
+	// Una pista de servidor (Subsonic) llega por una tubería y su identidad es
+	// `subsonic:<fuente>:<id>`, no un archivo: todavía no se puede saltar en
+	// ella, así que la barra de posición va deshabilitada. Se mira la ruta que
+	// reporta el backend, que es la fuente de verdad de lo que suena.
+	const isRemote = computed(() => isRemotePath(currentPath.value));
 	const queuedCount = computed(() => queue.value.length);
 	const trackCacheList = computed(() => Object.values(trackCacheByPath.value));
 	const favoriteEntries = computed(() =>
@@ -579,6 +585,19 @@ export const usePlayerStore = defineStore('player', () => {
 	};
 
 	/**
+	 * El backend cortó una pista remota que no llegó al final: se cayó la
+	 * conexión con el servidor de música a mitad de la canción.
+	 *
+	 * No se avanza la cola como en un fin normal: la canción no terminó. Se
+	 * detiene y se avisa. El mensaje va después de `stopPlayback`, que limpia
+	 * `error` al arrancar.
+	 */
+	const handleTrackInterrupted = async () => {
+		await stopPlayback();
+		error.value = t('player.remoteInterrupted');
+	};
+
+	/**
 	 * The backend began overlapping into the next track.
 	 *
 	 * It already started playing it — there is nothing to launch here. What is
@@ -828,6 +847,10 @@ export const usePlayerStore = defineStore('player', () => {
 			handleTrackFinished(event.payload);
 		});
 
+		unlistenTrackInterrupted = await listen<string | null>('audio-track-interrupted', () => {
+			void handleTrackInterrupted();
+		});
+
 		unlistenCrossfade = await listen<NowPlayingMetadata | null>(
 			'audio-crossfade-started',
 			(event) => {
@@ -913,6 +936,10 @@ export const usePlayerStore = defineStore('player', () => {
 		if (unlistenTrackFinished) {
 			unlistenTrackFinished();
 			unlistenTrackFinished = null;
+		}
+		if (unlistenTrackInterrupted) {
+			unlistenTrackInterrupted();
+			unlistenTrackInterrupted = null;
 		}
 		if (unlistenCrossfade) {
 			unlistenCrossfade();
@@ -1434,6 +1461,7 @@ export const usePlayerStore = defineStore('player', () => {
 		isDragOver,
 		isPaused,
 		isStream,
+		isRemote,
 		isPlaying,
 		pause,
 		play,
