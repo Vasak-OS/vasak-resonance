@@ -6497,7 +6497,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-resonance"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "base64 0.23.1",
  "color-thief",

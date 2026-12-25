@@ -102,15 +102,18 @@ fn recuperacion_tras_fallo(
     }
 }
 
-/// Un candado de proceso que serializa las operaciones que modifican el servidor
-/// guardado (`save_connection` y `forget`). Cada comando de Connect corre en su
-/// propio hilo (`spawn_blocking`), así que dos peticiones concurrentes podían
+/// Un candado de proceso que serializa las operaciones que tocan el servidor
+/// guardado: los escritores (`save_connection` y `forget`) y la lectura
+/// compuesta de `connected_client`. Cada comando de Connect corre en su propio
+/// hilo (`spawn_blocking`), así que dos peticiones concurrentes podían
 /// entrelazar su ciclo leer-modificar-escribir sobre la base y el llavero: la
 /// limpieza vieja de una —que borra la entrada del servidor anterior, indexada
 /// sólo por la dirección— llegaba a correr después de que la otra ya había vuelto
 /// a guardar ese mismo servidor, y le borraba la contraseña nueva. Serializadas,
 /// cada operación corre entera —incluida su limpieza— antes de que empiece la
-/// siguiente, así que ninguna limpieza queda desactualizada (#109).
+/// siguiente, así que ninguna limpieza queda desactualizada (#109). Bajo el mismo
+/// candado, las dos lecturas de `connected_client` ven un estado coherente, sin
+/// que una escritura se cuele entre la base y el llavero (#114).
 static CANDADO_STORE: Mutex<()> = Mutex::new(());
 
 /// Corre `trabajo` con el candado del store tomado. Tolera el envenenamiento: si
@@ -287,12 +290,37 @@ fn olvidar() -> Result<(), String> {
 ///
 /// `Ok(None)` si no hay servidor configurado: es un estado normal —todavía nadie
 /// se conectó—, no un error.
+///
+/// Las dos lecturas —la dirección y el usuario de la base, y después la contraseña
+/// del llavero— van juntas bajo [`CANDADO_STORE`], el mismo candado que serializa
+/// a los escritores, para tomar un estado coherente. Sin él, un `save_connection`
+/// o un `forget` concurrente se colaba entre ambas: al cambiar de servidor, el
+/// guardado borraba la entrada del anterior tras su COMMIT y la lectura caía en un
+/// «no hay contraseña» espurio; con el mismo servidor, el guardado escribía la
+/// contraseña nueva antes de su COMMIT y la lectura emparejaba el usuario viejo
+/// con la credencial nueva (#114).
 pub fn connected_client() -> Result<Option<SubsonicClient>, String> {
-    let Some(conn) = load_connection()? else {
-        return Ok(None);
-    };
-    let password = cargar_password(&conn.base_url)?;
-    SubsonicClient::new(conn, password).map(Some)
+    cliente_coherente(load_connection, cargar_password)
+}
+
+/// El núcleo de `connected_client`, con las dos lecturas inyectables para poder
+/// probar la serialización sin una base ni un llavero reales (como
+/// `recuperacion_tras_fallo` lo es para la recuperación). Toma [`CANDADO_STORE`] y
+/// hace las dos lecturas adentro, así ninguna escritura serializada se intercala
+/// entre leer la dirección y el usuario (de la base) y leer la contraseña (del
+/// llavero): o las dos ven el estado de antes de la escritura, o las dos el de
+/// después, nunca una mezcla (#114).
+fn cliente_coherente(
+    leer_conexion: impl FnOnce() -> Result<Option<Connection>, String>,
+    leer_password: impl FnOnce(&str) -> Result<Zeroizing<String>, String>,
+) -> Result<Option<SubsonicClient>, String> {
+    con_candado_de_store(|| {
+        let Some(conn) = leer_conexion()? else {
+            return Ok(None);
+        };
+        let password = leer_password(&conn.base_url)?;
+        SubsonicClient::new(conn, password).map(Some)
+    })
 }
 
 // ───────────────────────────── Llavero (Linux) ────────────────────────────────
@@ -376,6 +404,15 @@ fn borrar_password(_base_url: &str) -> Result<(), String> {
 mod pruebas {
     use super::*;
 
+    /// `CANDADO_STORE` es un estático del proceso y `cargo test` corre las pruebas
+    /// en paralelo: una prueba que sostiene el candado haría pasar en falso a otra
+    /// que afirma si está tomado o libre. Las que lo miran se serializan acá.
+    static SERIE: Mutex<()> = Mutex::new(());
+
+    fn en_serie() -> std::sync::MutexGuard<'static, ()> {
+        SERIE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn si_falla_la_escritura_se_restaura_la_clave_solo_en_el_mismo_servidor_con_previa() {
         assert!(matches!(
@@ -399,6 +436,7 @@ mod pruebas {
 
     #[test]
     fn una_operacion_del_store_mantiene_el_candado_tomado() {
+        let _serie = en_serie();
         use std::sync::mpsc;
         use std::sync::TryLockError;
 
@@ -434,7 +472,77 @@ mod pruebas {
 
     #[test]
     fn el_candado_del_store_sigue_andando_tras_un_panico() {
+        let _serie = en_serie();
         let _ = std::thread::spawn(|| con_candado_de_store(|| panic!("pánico a propósito"))).join();
         assert_eq!(con_candado_de_store(|| 7), 7);
+    }
+
+    #[test]
+    fn la_lectura_compuesta_de_connected_client_va_bajo_el_candado_del_store() {
+        let _serie = en_serie();
+        use std::sync::TryLockError;
+
+        // Se captura el estado del candado en el punto exacto entre las dos
+        // lecturas (la base y el llavero), sin hilos ni esperas. Con el candado
+        // tomado da `WouldBlock`; sin él (pass-through) daría `Ok`. Se afirma
+        // `WouldBlock` en concreto para que un envenenamiento previo (`Poisoned`)
+        // no la haga pasar en falso.
+        let mut entre_lecturas = None;
+        let resultado = cliente_coherente(
+            || Ok(Some(Connection::new("http://host.test", "usuario")?)),
+            |_| {
+                entre_lecturas = Some(CANDADO_STORE.try_lock().map(|_| ()));
+                Ok(Zeroizing::new("clave".to_string()))
+            },
+        );
+
+        assert!(
+            matches!(resultado, Ok(Some(_))),
+            "la lectura coherente tendría que armar el cliente"
+        );
+        assert!(
+            matches!(entre_lecturas, Some(Err(TryLockError::WouldBlock))),
+            "entre leer la base y leer el llavero el candado del store tiene que \
+             estar tomado; si no, un guardado se cuela y da un «no hay contraseña» \
+             espurio o una credencial emparejada con el usuario viejo (#114)"
+        );
+    }
+
+    #[test]
+    fn la_lectura_de_la_base_tambien_corre_bajo_el_candado_y_se_libera_al_terminar() {
+        let _serie = en_serie();
+        use std::sync::TryLockError;
+
+        let mut durante_la_base = None;
+        let resultado = cliente_coherente(
+            || {
+                durante_la_base = Some(CANDADO_STORE.try_lock().map(|_| ()));
+                Ok(None)
+            },
+            |_| panic!("sin servidor guardado no se lee el llavero"),
+        );
+
+        assert!(matches!(resultado, Ok(None)));
+        assert!(matches!(
+            durante_la_base,
+            Some(Err(TryLockError::WouldBlock))
+        ));
+        // Terminada la lectura, el candado vuelve a estar disponible.
+        assert_eq!(con_candado_de_store(|| 1), 1);
+    }
+
+    #[test]
+    fn si_falla_el_llavero_la_lectura_coherente_devuelve_el_error_y_libera_el_candado() {
+        let _serie = en_serie();
+        let resultado = cliente_coherente(
+            || Ok(Some(Connection::new("http://host.test", "usuario")?)),
+            |_| Err("No hay una contraseña guardada para este servidor.".to_string()),
+        );
+
+        assert!(matches!(
+            resultado,
+            Err(ref e) if e == "No hay una contraseña guardada para este servidor."
+        ));
+        assert_eq!(con_candado_de_store(|| 2), 2);
     }
 }
