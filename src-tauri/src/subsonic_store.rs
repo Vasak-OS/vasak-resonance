@@ -14,6 +14,8 @@
 //! `cfg(target_os = "linux")`, con un apunte para los demás sistemas que deja
 //! compilar sin él. En la práctica la aplicación es de Linux, y el CI también.
 
+use std::sync::Mutex;
+
 use zeroize::Zeroizing;
 
 use crate::db::{get_database_path, get_setting, open_database, set_setting};
@@ -100,7 +102,35 @@ fn recuperacion_tras_fallo(
     }
 }
 
+/// Un candado de proceso que serializa las operaciones que modifican el servidor
+/// guardado (`save_connection` y `forget`). Cada comando de Connect corre en su
+/// propio hilo (`spawn_blocking`), así que dos peticiones concurrentes podían
+/// entrelazar su ciclo leer-modificar-escribir sobre la base y el llavero: la
+/// limpieza vieja de una —que borra la entrada del servidor anterior, indexada
+/// sólo por la dirección— llegaba a correr después de que la otra ya había vuelto
+/// a guardar ese mismo servidor, y le borraba la contraseña nueva. Serializadas,
+/// cada operación corre entera —incluida su limpieza— antes de que empiece la
+/// siguiente, así que ninguna limpieza queda desactualizada (#109).
+static CANDADO_STORE: Mutex<()> = Mutex::new(());
+
+/// Corre `trabajo` con el candado del store tomado. Tolera el envenenamiento: si
+/// una operación anterior entró en pánico, recupera el guard igual —cada
+/// operación relee el estado desde cero, así que no hay un invariante en memoria
+/// que proteger— en vez de propagar el `PoisonError`.
+fn con_candado_de_store<T>(trabajo: impl FnOnce() -> T) -> T {
+    let _guard = CANDADO_STORE
+        .lock()
+        .unwrap_or_else(|envenenado| envenenado.into_inner());
+    trabajo()
+}
+
+/// Serializada bajo [`CANDADO_STORE`] para que su limpieza final no pise la
+/// contraseña de otra escritura concurrente (#109).
 pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> {
+    con_candado_de_store(|| guardar_conexion(conn, password))
+}
+
+fn guardar_conexion(conn: &Connection, password: &str) -> Result<(), String> {
     let db_path = get_database_path()?;
     let db = open_database(&db_path)?;
 
@@ -193,7 +223,13 @@ pub fn save_connection(conn: &Connection, password: &str) -> Result<(), String> 
 }
 
 /// Olvida el servidor: borra la contraseña del llavero y vacía la configuración.
+/// Serializada bajo [`CANDADO_STORE`], como `save_connection`, para no entrelazar
+/// su ciclo leer-modificar-escribir con el de una conexión concurrente (#109).
 pub fn forget() -> Result<(), String> {
+    con_candado_de_store(olvidar)
+}
+
+fn olvidar() -> Result<(), String> {
     let db_path = get_database_path()?;
     let db = open_database(&db_path)?;
     let url = get_setting(&db, CLAVE_URL).unwrap_or_default();
@@ -359,5 +395,46 @@ mod pruebas {
                 "({mismo}, {previa}) tendría que borrar"
             );
         }
+    }
+
+    #[test]
+    fn una_operacion_del_store_mantiene_el_candado_tomado() {
+        use std::sync::mpsc;
+        use std::sync::TryLockError;
+
+        let (tx_handshake, rx_handshake) = mpsc::channel::<()>();
+        let (tx_release, rx_release) = mpsc::channel::<()>();
+
+        let trabajador = std::thread::spawn(move || {
+            con_candado_de_store(|| {
+                // "Ya tengo el candado."
+                tx_handshake.send(()).unwrap();
+                // Me quedo adentro hasta que me liberen.
+                rx_release.recv().unwrap();
+            });
+        });
+
+        // Esperamos a que el trabajador tenga el candado tomado.
+        rx_handshake.recv().unwrap();
+
+        // Con una operación en curso, el candado tiene que estar ocupado: cualquier
+        // otra operación se bloquearía. Sin el candado (pass-through) estaría libre
+        // y daría `Ok`. Se afirma `WouldBlock` en concreto, no sólo `is_err()`, para
+        // que el envenenamiento que deja la prueba del pánico (si corre antes) no la
+        // haga pasar en falso: libre pero envenenado daría `Poisoned`.
+        assert!(
+            matches!(CANDADO_STORE.try_lock(), Err(TryLockError::WouldBlock)),
+            "con una operación en curso, el candado del store tiene que estar tomado; \
+             si no, dos operaciones pueden entrelazar su limpieza y pisar la contraseña (#109)"
+        );
+
+        tx_release.send(()).unwrap();
+        trabajador.join().unwrap();
+    }
+
+    #[test]
+    fn el_candado_del_store_sigue_andando_tras_un_panico() {
+        let _ = std::thread::spawn(|| con_candado_de_store(|| panic!("pánico a propósito"))).join();
+        assert_eq!(con_candado_de_store(|| 7), 7);
     }
 }
