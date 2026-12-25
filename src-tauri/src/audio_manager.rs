@@ -435,6 +435,59 @@ impl Playback {
     }
 }
 
+/// Mata el proceso y lo cosecha (`wait`) para que no quede de zombi. Rust no
+/// hace `wait` al soltar un `Child`, así que un ffmpeg ya lanzado seguiría
+/// ocupando una entrada en la tabla de procesos hasta que cierre la app.
+fn reap_child(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Cuida el `Child` de ffmpeg entre el `spawn` y el momento en que pasa a
+/// manos de `Playback`. Si se suelta antes de `into_inner` —porque algún `?`
+/// del arranque (escritura del stdin, lectura de la cabecera WAV, creación del
+/// sink) cortó— lo mata y lo cosecha en su `drop`. En el camino feliz,
+/// `into_inner` se lleva el `Child` y el `drop` no hace nada.
+struct ReapGuard(Option<std::process::Child>);
+
+impl ReapGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    /// Entrega el `Child` y desarma el guard: a partir de acá el `drop` no
+    /// cosecha nada.
+    fn into_inner(mut self) -> std::process::Child {
+        self.0.take().expect("el Child sólo se saca una vez")
+    }
+}
+
+impl std::ops::Deref for ReapGuard {
+    type Target = std::process::Child;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("el Child está presente hasta into_inner")
+    }
+}
+
+impl std::ops::DerefMut for ReapGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("el Child está presente hasta into_inner")
+    }
+}
+
+impl Drop for ReapGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            reap_child(&mut child);
+        }
+    }
+}
+
 /// A crossfade in flight.
 struct Fade {
     started_at: Instant,
@@ -641,7 +694,7 @@ impl AudioManager {
         volume: f32,
         stdin_payload: Option<&str>,
     ) -> Result<Playback, String> {
-        let mut child = std::process::Command::new("ffmpeg")
+        let child = std::process::Command::new("ffmpeg")
             .args(args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -658,6 +711,11 @@ impl AudioManager {
                     format!("Error al ejecutar ffmpeg: {e}")
                 }
             })?;
+
+        // Desde acá, cualquier `?` que corte el arranque tiene que matar y
+        // cosechar ffmpeg antes de soltarlo; el guard lo garantiza incluso con
+        // el `?`. `into_inner`, más abajo, lo desarma al entregar el `Child`.
+        let mut child = ReapGuard::new(child);
 
         // La lista de entrada (con la URL firmada) se entrega por stdin y se
         // cierra al toque: `/proc/<pid>/cmdline` sólo muestra `pipe:0`. El
@@ -733,7 +791,7 @@ impl AudioManager {
 
         Ok(Playback {
             sink,
-            child,
+            child: child.into_inner(),
             decoder: Some(decoder_handle),
             active,
         })
@@ -1905,5 +1963,119 @@ mod tests {
         // Barely started: an 8-second ramp is half the progress of a 4-second
         // one at the same instant, and both round to nearly zero here.
         assert!(fade.progress() < 0.01);
+    }
+
+    // --- Cosecha del ffmpeg de arranque (issue #112) -----------------------
+
+    /// Estado del proceso según `/proc/<pid>/stat` (tercer campo): `Z` es
+    /// zombi. `None` si el proceso ya no existe, es decir, fue cosechado.
+    fn process_state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // El nombre va entre paréntesis y puede tener espacios: el estado
+        // es lo que sigue al último `)`.
+        let after_name = stat.rsplit_once(')')?.1;
+        after_name.trim_start().chars().next()
+    }
+
+    fn spawn_sleeper() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep debería poder lanzarse")
+    }
+
+    /// Lanza un proceso que termina enseguida y espera a que quede zombi
+    /// (terminó, nadie lo cosechó) sin llamar a `wait`.
+    fn spawn_exited_unreaped() -> std::process::Child {
+        let child = std::process::Command::new("true")
+            .spawn()
+            .expect("true debería poder lanzarse");
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_state(pid) != Some('Z') {
+            assert!(Instant::now() < deadline, "el proceso nunca llegó a zombi");
+            std::thread::yield_now();
+        }
+        child
+    }
+
+    #[test]
+    fn soltar_el_guard_sin_into_inner_mata_y_cosecha_el_proceso() {
+        // Es el camino de error de `spawn_playback`: un `?` corta el arranque
+        // y el guard se suelta sin haber entregado el Child.
+        let child = spawn_sleeper();
+        let pid = child.id();
+        let guard = ReapGuard::new(child);
+        assert!(matches!(process_state(pid), Some(c) if c != 'Z'));
+
+        drop(guard);
+
+        assert_eq!(
+            process_state(pid),
+            None,
+            "el proceso debió morir y cosecharse"
+        );
+    }
+
+    #[test]
+    fn soltar_el_guard_cosecha_un_proceso_que_ya_termino_sin_dejar_zombi() {
+        // ffmpeg que muere solo durante el arranque (cabecera inválida, entrada
+        // rota): queda zombi hasta que alguien lo cosecha.
+        let child = spawn_exited_unreaped();
+        let pid = child.id();
+        assert_eq!(process_state(pid), Some('Z'));
+
+        drop(ReapGuard::new(child));
+
+        assert_eq!(process_state(pid), None, "el zombi debió cosecharse");
+    }
+
+    #[test]
+    fn into_inner_entrega_el_proceso_vivo_y_el_drop_no_lo_cosecha() {
+        let child = spawn_sleeper();
+        let pid = child.id();
+        let guard = ReapGuard::new(child);
+
+        let mut child = guard.into_inner();
+
+        // El guard ya se soltó dentro de `into_inner`: el proceso sigue vivo.
+        assert!(matches!(process_state(pid), Some(c) if c != 'Z'));
+        assert_eq!(child.id(), pid);
+        assert!(child.try_wait().expect("try_wait").is_none());
+
+        reap_child(&mut child);
+        assert_eq!(process_state(pid), None);
+    }
+
+    #[test]
+    fn el_guard_se_usa_como_el_child_por_deref_y_deref_mut() {
+        let child = spawn_sleeper();
+        let pid = child.id();
+        let mut guard = ReapGuard::new(child);
+
+        // `Deref`: lectura del Child.
+        assert_eq!(guard.id(), pid);
+        // `DerefMut`: operación que pide `&mut Child`.
+        assert!(guard.try_wait().expect("try_wait").is_none());
+    }
+
+    #[test]
+    fn reap_child_mata_y_cosecha_un_proceso_vivo() {
+        let mut child = spawn_sleeper();
+        let pid = child.id();
+
+        reap_child(&mut child);
+
+        assert_eq!(process_state(pid), None);
+        // Ya cosechado: un segundo `wait` devuelve el estado guardado.
+        assert!(child.try_wait().expect("try_wait").is_some());
+    }
+
+    #[test]
+    fn reap_child_es_inofensivo_con_un_proceso_ya_cosechado() {
+        let mut child = spawn_sleeper();
+        reap_child(&mut child);
+        // Repetirlo no entra en pánico aunque `kill` falle.
+        reap_child(&mut child);
     }
 }
