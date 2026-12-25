@@ -398,54 +398,38 @@ mod pruebas {
     }
 
     #[test]
-    fn dos_operaciones_del_store_nunca_corren_a_la_vez() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{mpsc, Arc};
-        use std::time::Duration;
+    fn una_operacion_del_store_mantiene_el_candado_tomado() {
+        use std::sync::mpsc;
+        use std::sync::TryLockError;
 
-        let activos = Arc::new(AtomicUsize::new(0));
-        let maximo = Arc::new(AtomicUsize::new(0));
         let (tx_handshake, rx_handshake) = mpsc::channel::<()>();
         let (tx_release, rx_release) = mpsc::channel::<()>();
 
-        let primero = {
-            let (activos, maximo) = (activos.clone(), maximo.clone());
-            std::thread::spawn(move || {
-                con_candado_de_store(|| {
-                    let ahora = activos.fetch_add(1, Ordering::SeqCst) + 1;
-                    maximo.fetch_max(ahora, Ordering::SeqCst);
-                    // "Estoy adentro, con el candado."
-                    tx_handshake.send(()).unwrap();
-                    // Sólo vence si el segundo quedó bloqueado en el candado
-                    // (serializado); sin candado el segundo lo libera al instante.
-                    let _ = rx_release.recv_timeout(Duration::from_secs(2));
-                    activos.fetch_sub(1, Ordering::SeqCst);
-                });
-            })
-        };
+        let trabajador = std::thread::spawn(move || {
+            con_candado_de_store(|| {
+                // "Ya tengo el candado."
+                tx_handshake.send(()).unwrap();
+                // Me quedo adentro hasta que me liberen.
+                rx_release.recv().unwrap();
+            });
+        });
 
-        // El segundo arranca recién cuando el primero ya está adentro.
+        // Esperamos a que el trabajador tenga el candado tomado.
         rx_handshake.recv().unwrap();
 
-        let segundo = {
-            let (activos, maximo) = (activos.clone(), maximo.clone());
-            std::thread::spawn(move || {
-                con_candado_de_store(|| {
-                    let ahora = activos.fetch_add(1, Ordering::SeqCst) + 1;
-                    maximo.fetch_max(ahora, Ordering::SeqCst);
-                    let _ = tx_release.send(());
-                    activos.fetch_sub(1, Ordering::SeqCst);
-                });
-            })
-        };
-        primero.join().unwrap();
-        segundo.join().unwrap();
-
-        assert_eq!(
-            maximo.load(Ordering::SeqCst),
-            1,
-            "dos operaciones del store corrieron a la vez: la limpieza de una puede pisar la contraseña de la otra (#109)"
+        // Con una operación en curso, el candado tiene que estar ocupado: cualquier
+        // otra operación se bloquearía. Sin el candado (pass-through) estaría libre
+        // y daría `Ok`. Se afirma `WouldBlock` en concreto, no sólo `is_err()`, para
+        // que el envenenamiento que deja la prueba del pánico (si corre antes) no la
+        // haga pasar en falso: libre pero envenenado daría `Poisoned`.
+        assert!(
+            matches!(CANDADO_STORE.try_lock(), Err(TryLockError::WouldBlock)),
+            "con una operación en curso, el candado del store tiene que estar tomado; \
+             si no, dos operaciones pueden entrelazar su limpieza y pisar la contraseña (#109)"
         );
+
+        tx_release.send(()).unwrap();
+        trabajador.join().unwrap();
     }
 
     #[test]
