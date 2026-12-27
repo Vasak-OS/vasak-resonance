@@ -1,5 +1,6 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
+import type { NoticeTone, ToastNotice } from '@vasakgroup/vue-libvasak';
 import { defineStore } from 'pinia';
 import { computed, ref, shallowRef, watch } from 'vue';
 import { devLog } from '@/composables/useDevLog';
@@ -38,6 +39,13 @@ import {
 import { useSettingsStore } from '@/stores/settings';
 import { type EstadoParaDiscord, hayQueAvisar } from '@/tools/discordPresence';
 
+/**
+ * Cuánto queda en pantalla el aviso de un corte remoto. Más largo que el aviso
+ * de «agregado a favoritos» (2,6 s): es algo que salió mal y el usuario puede
+ * estar sin mirar la ventana cuando pasa.
+ */
+const REMOTE_INTERRUPTED_TOAST_MS = 6000;
+
 export const usePlayerStore = defineStore('player', () => {
 	const { t } = useI18n();
 	const settingsStore = useSettingsStore();
@@ -72,6 +80,7 @@ export const usePlayerStore = defineStore('player', () => {
 	const error = ref('');
 	const isDragOver = ref(false);
 	const globalBadgeMessage = ref('');
+	const globalBadgeTone = ref<NoticeTone>('info');
 	const isScanning = ref(false);
 	let globalBadgeTimeout: number | null = null;
 	let unlistenProgress: UnlistenFn | null = null;
@@ -459,8 +468,9 @@ export const usePlayerStore = defineStore('player', () => {
 		await ensureMetadataForPaths(favoritePaths.value);
 	};
 
-	const showGlobalBadge = (message: string, durationMs = 2600) => {
+	const showGlobalBadge = (message: string, durationMs = 2600, tone: NoticeTone = 'info') => {
 		globalBadgeMessage.value = message;
+		globalBadgeTone.value = tone;
 		if (typeof window === 'undefined') {
 			return;
 		}
@@ -474,6 +484,24 @@ export const usePlayerStore = defineStore('player', () => {
 			globalBadgeTimeout = null;
 		}, durationMs);
 	};
+
+	/**
+	 * El aviso transitorio de la ventana como lista para `ToastArea`, para que
+	 * las dos ventanas —la principal y el mini reproductor— lo muestren con la
+	 * misma fuente. Antes vivía suelto en `WindowAppLayout`, y el mini
+	 * reproductor se quedaba sin él: un corte de red avisado ahí no se veía.
+	 */
+	const toastNotices = computed<ToastNotice[]>(() =>
+		globalBadgeMessage.value
+			? [
+					{
+						id: globalBadgeMessage.value,
+						message: globalBadgeMessage.value,
+						tone: globalBadgeTone.value,
+					},
+				]
+			: []
+	);
 
 	/** Lo que suena, como entrada: conserva la parte remota para re-encolarla. */
 	const currentEntry = (): string | QueueEntry | null => {
@@ -553,6 +581,12 @@ export const usePlayerStore = defineStore('player', () => {
 	const tryAutoAdvance = (payload: PlaybackProgressEvent) => {
 		if (isAdvancingQueue.value) return;
 		if (!payload.path || !hasNextTrack.value) return;
+		// Una pista remota no avanza por el reloj: su posición es tiempo de pared
+		// y un tramo de red lenta cerca del final lo haría llegar a la duración
+		// con audio todavía por sonar, saltando a la siguiente mientras ffmpeg
+		// aún reconecta. El fin de una remota lo decide el backend (su evento
+		// `finished`/`interrupted`, que mira el sink vaciado), no esto.
+		if (isRemotePath(payload.path)) return;
 		if (lastAutoAdvancedPath.value === payload.path) return;
 
 		const effectiveDuration = payload.duration_seconds ?? durationSeconds.value;
@@ -589,12 +623,20 @@ export const usePlayerStore = defineStore('player', () => {
 	 * conexión con el servidor de música a mitad de la canción.
 	 *
 	 * No se avanza la cola como en un fin normal: la canción no terminó. Se
-	 * detiene y se avisa. El mensaje va después de `stopPlayback`, que limpia
-	 * `error` al arrancar.
+	 * detiene y se avisa con un aviso visible (un corte silencioso dejaría al
+	 * usuario sin saber por qué paró la música).
+	 *
+	 * El aviso trae la identidad de la pista cortada: sólo se actúa si es la que
+	 * suena ahora. Un aviso que llega tarde, cuando ya se saltó a otra, no debe
+	 * frenar la nueva —como `handleCrossfadeStarted`, que compara contra la
+	 * cabeza de la cola antes de tocar nada—.
 	 */
-	const handleTrackInterrupted = async () => {
+	const handleTrackInterrupted = async (interruptedPath: string | null) => {
+		if (interruptedPath !== null && interruptedPath !== currentPath.value) {
+			return;
+		}
 		await stopPlayback();
-		error.value = t('player.remoteInterrupted');
+		showGlobalBadge(t('player.remoteInterrupted'), REMOTE_INTERRUPTED_TOAST_MS, 'warning');
 	};
 
 	/**
@@ -847,8 +889,8 @@ export const usePlayerStore = defineStore('player', () => {
 			handleTrackFinished(event.payload);
 		});
 
-		unlistenTrackInterrupted = await listen<string | null>('audio-track-interrupted', () => {
-			void handleTrackInterrupted();
+		unlistenTrackInterrupted = await listen<string | null>('audio-track-interrupted', (event) => {
+			void handleTrackInterrupted(event.payload);
 		});
 
 		unlistenCrossfade = await listen<NowPlayingMetadata | null>(
@@ -1436,6 +1478,7 @@ export const usePlayerStore = defineStore('player', () => {
 		favoritePaths,
 		favoriteEntries,
 		globalBadgeMessage,
+		toastNotices,
 		getTrackMetadata,
 		enqueuePaths,
 		showGlobalBadge,
