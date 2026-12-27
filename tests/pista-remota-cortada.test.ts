@@ -48,10 +48,44 @@ describe('el corte de red en una pista remota', () => {
 		await emit('audio-track-interrupted', 'subsonic:srv:a');
 
 		expect(invocaciones).toContain('stop');
-		expect(player.error).toBe('player.remoteInterrupted');
+		// El aviso es visible (toast), no sólo un texto interno que nadie dibuja.
+		expect(player.toastNotices).toEqual([
+			expect.objectContaining({ message: 'player.remoteInterrupted', tone: 'warning' }),
+		]);
+		expect(player.error).toBe('');
 		// La siguiente sigue en la cola y no se mandó a reproducir.
 		expect(player.queueEntries.map((entry) => entry.path)).toEqual(['subsonic:b']);
 		expect(remotasReproducidas()).toEqual([]);
+	});
+});
+
+describe('un aviso de corte de otra pista', () => {
+	test('no frena la pista que suena ahora ni muestra el aviso', async () => {
+		const player = usePlayerStore();
+		await player.initProgressListener();
+		await player.playRemoteList([cancion('a'), cancion('b')]);
+		player.currentPath = 'subsonic:srv:b';
+		invocaciones.length = 0;
+		argumentos.length = 0;
+
+		// Llega tarde: el corte era de la `a` y ya se saltó a la `b`.
+		await emit('audio-track-interrupted', 'subsonic:srv:a');
+
+		expect(invocaciones).not.toContain('stop');
+		expect(player.toastNotices).toEqual([]);
+	});
+
+	test('sin ruta en el aviso se asume la pista actual: para y avisa', async () => {
+		const player = usePlayerStore();
+		await player.initProgressListener();
+		await player.playRemoteList([cancion('a')]);
+		player.currentPath = 'subsonic:srv:a';
+		invocaciones.length = 0;
+
+		await emit('audio-track-interrupted', null);
+
+		expect(invocaciones).toContain('stop');
+		expect(player.toastNotices).toHaveLength(1);
 	});
 });
 

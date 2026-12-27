@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 import { createPinia, setActivePinia } from 'pinia';
 import type { RemoteSong } from '../src/services/subsonic.service';
 import { usePlayerStore } from '../src/stores/player';
-import { argumentos, arreglar, contestar, invocaciones, romper } from './dobles';
+import { argumentos, arreglar, contestar, emit, invocaciones, olvidarTodo, romper } from './dobles';
 
 /**
  * La cola con pistas de un servidor mezcladas con archivos locales.
@@ -49,6 +49,8 @@ const localesAbiertas = () =>
 		.map((llamada) => llamada.args.filePath);
 
 beforeEach(() => {
+	// Sin esto los oyentes de un store anterior siguen vivos y atienden el evento.
+	olvidarTodo();
 	localStorage.clear();
 	invocaciones.length = 0;
 	argumentos.length = 0;
@@ -113,6 +115,40 @@ describe('reproducir una lista remota', () => {
 
 		expect(localesAbiertas()).toEqual(['/m/local.mp3']);
 		expect(player.queueEntries).toEqual([]);
+	});
+});
+
+describe('el avance por el reloj', () => {
+	const progreso = (path: string) => ({
+		path,
+		position_seconds: 100,
+		duration_seconds: 100,
+	});
+
+	test('una pista remota no avanza la cola cuando la posición llega a la duración', async () => {
+		const player = usePlayerStore();
+		await player.initProgressListener();
+		await player.playRemoteList([cancion('a'), cancion('b')]);
+		invocaciones.length = 0;
+		argumentos.length = 0;
+
+		await emit('audio-playback-progress', progreso('subsonic:srv:a'));
+
+		// El fin de una remota lo decide el backend, no el reloj de pared.
+		expect(remotasReproducidas()).toEqual([]);
+		expect(player.queueEntries.map((entry) => entry.path)).toEqual(['subsonic:b']);
+	});
+
+	test('una pista local sí avanza la cola al llegar a la duración', async () => {
+		const player = usePlayerStore();
+		await player.initProgressListener();
+		await player.playRemoteList([cancion('a'), cancion('b')]);
+		invocaciones.length = 0;
+		argumentos.length = 0;
+
+		await emit('audio-playback-progress', progreso('/m/local.mp3'));
+
+		expect(remotasReproducidas()).toEqual(['b']);
 	});
 });
 
