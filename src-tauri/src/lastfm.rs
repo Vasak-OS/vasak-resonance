@@ -327,7 +327,11 @@ pub fn set_scrobble_remoto(habilitado: bool) -> Result<(), String> {
     let db_path = crate::db::get_database_path()?;
     let conn = crate::db::open_database(&db_path)?;
 
-    crate::db::set_setting(&conn, CLAVE_SCROBBLE_REMOTO, if habilitado { "1" } else { "0" })
+    crate::db::set_setting(
+        &conn,
+        CLAVE_SCROBBLE_REMOTO,
+        if habilitado { "1" } else { "0" },
+    )
 }
 
 /// El que habla con la API.

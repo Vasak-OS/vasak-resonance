@@ -34,7 +34,7 @@ import { lastfmStep } from '@/tools/lastfm';
 const { t } = useI18n();
 const settings = useSettingsStore();
 
-const lastfm = ref<LastfmStatus>({ configured: false, user: null });
+const lastfm = ref<LastfmStatus>({ configured: false, user: null, scrobbleRemote: false });
 const pendingToken = ref<string | null>(null);
 const lastfmError = ref<string | null>(null);
 
