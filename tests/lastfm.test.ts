@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
+import { Checkbox } from '@vasakgroup/vue-libvasak';
 import { mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
@@ -87,6 +88,7 @@ describe('scrobbling de fuentes remotas', () => {
 		argumentos.length = 0;
 		arreglar('lastfm_status');
 		arreglar('lastfm_set_scrobble_remote');
+		arreglar('lastfm_status');
 	});
 
 	test('el ajuste encendido llega como scrobbleRemote', async () => {
@@ -149,7 +151,11 @@ describe('la sección de ajustes', () => {
 	 * `t()` devuelve la clave en las pruebas —no hay plugin de idiomas—, así que
 	 * lo que se busca es la clave y no el texto en español.
 	 */
-	const withStatus = async (status: { configurado: boolean; usuario: string | null }) => {
+	const withStatus = async (status: {
+		configurado: boolean;
+		usuario: string | null;
+		scrobble_remoto?: boolean;
+	}) => {
 		contestar('lastfm_status', status);
 		const view = mount(SettingsView);
 		// El estado se pide al montar y vuelve por una promesa, y los ajustes
@@ -236,14 +242,74 @@ describe('la sección de ajustes', () => {
 
 	test('si el backend rechaza el cambio, la casilla vuelve a lo guardado y avisa', async () => {
 		const view = await withStatus({ configurado: true, usuario: 'pato' });
+		invocaciones.length = 0;
 		romper('lastfm_set_scrobble_remote');
+		// Si el manejador recargara el estado y esa lectura también fallara,
+		// devolvería OFF y la sección entera desaparecería.
+		romper('lastfm_status');
 
 		await casilla(view).setValue(true);
 		await new Promise((done) => setTimeout(done, 10));
 
 		expect((casilla(view).element as HTMLInputElement).checked).toBe(false);
 		expect(view.text()).toContain('settings.lastfmError');
+		// La cuenta vinculada sigue a la vista y no se recargó todo el estado.
+		expect(view.text()).toContain('settings.lastfmLinkedAs');
+		expect(invocaciones).not.toContain('lastfm_status');
 		arreglar('lastfm_set_scrobble_remote');
+		arreglar('lastfm_status');
+	});
+
+	test('si rechaza apagar, la casilla vuelve a quedar prendida y la cuenta sigue', async () => {
+		const view = await withStatus({ configurado: true, usuario: 'pato', scrobble_remoto: true });
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(true);
+		invocaciones.length = 0;
+		romper('lastfm_set_scrobble_remote');
+		// Si el manejador recargara el estado y esa lectura también fallara,
+		// devolvería OFF y la sección entera desaparecería.
+		romper('lastfm_status');
+
+		await casilla(view).setValue(false);
+		await new Promise((done) => setTimeout(done, 10));
+
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(true);
+		expect(view.text()).toContain('settings.lastfmError');
+		expect(view.text()).toContain('settings.lastfmLinkedAs');
+		expect(invocaciones).not.toContain('lastfm_status');
+		arreglar('lastfm_set_scrobble_remote');
+		arreglar('lastfm_status');
+	});
+
+	test('un segundo cambio con el primero en vuelo no manda otro pedido', async () => {
+		const view = await withStatus({ configurado: true, usuario: 'pato' });
+		invocaciones.length = 0;
+		let resolver: (valor: unknown) => void = () => {};
+		contestar(
+			'lastfm_set_scrobble_remote',
+			new Promise((done) => {
+				resolver = done;
+			})
+		);
+
+		await casilla(view).setValue(true);
+		// La casilla se deshabilita mientras el pedido vuela, pero la guarda del
+		// manejador no puede depender de eso: se emite el cambio directo, saltando
+		// el `disabled`, como lo haría un evento que ya venía en cola.
+		view
+			.findAllComponents(Checkbox)
+			.find(
+				(c) =>
+					c.attributes('id') === 'lastfm-scrobble-remote' ||
+					c.find('#lastfm-scrobble-remote').exists()
+			)
+			?.vm.$emit('change', false);
+		await casilla(view).setValue(false);
+		await new Promise((done) => setTimeout(done, 10));
+
+		expect(invocaciones.filter((c) => c === 'lastfm_set_scrobble_remote')).toHaveLength(1);
+
+		resolver({ configurado: true, usuario: 'pato', scrobble_remoto: true });
+		await new Promise((done) => setTimeout(done, 10));
 	});
 
 	/**
