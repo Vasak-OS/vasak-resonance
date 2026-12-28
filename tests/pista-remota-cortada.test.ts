@@ -37,7 +37,7 @@ beforeEach(() => {
 });
 
 describe('el corte de red en una pista remota', () => {
-	test('se detiene y avisa, sin avanzar la cola', async () => {
+	test('avisa sin frenar ni avanzar la cola', async () => {
 		const player = usePlayerStore();
 		await player.initProgressListener();
 		await player.playRemoteList([cancion('a'), cancion('b')]);
@@ -47,7 +47,8 @@ describe('el corte de red en una pista remota', () => {
 
 		await emit('audio-track-interrupted', 'subsonic:srv:a');
 
-		expect(invocaciones).toContain('stop');
+		// Frenar la pista cortada es cosa del backend, que ya lo hizo al avisar.
+		expect(invocaciones).not.toContain('stop');
 		// El aviso es visible (toast), no sólo un texto interno que nadie dibuja.
 		expect(player.toastNotices).toEqual([
 			expect.objectContaining({ message: 'player.remoteInterrupted', tone: 'warning' }),
@@ -75,7 +76,7 @@ describe('un aviso de corte de otra pista', () => {
 		expect(player.toastNotices).toEqual([]);
 	});
 
-	test('sin ruta en el aviso se asume la pista actual: para y avisa', async () => {
+	test('sin ruta en el aviso se asume la pista actual: avisa', async () => {
 		const player = usePlayerStore();
 		await player.initProgressListener();
 		await player.playRemoteList([cancion('a')]);
@@ -84,7 +85,28 @@ describe('un aviso de corte de otra pista', () => {
 
 		await emit('audio-track-interrupted', null);
 
-		expect(invocaciones).toContain('stop');
+		expect(invocaciones).not.toContain('stop');
+		expect(player.toastNotices).toHaveLength(1);
+	});
+
+	test('no frena una pista de reemplazo que ya arrancó aunque currentPath siga en la cortada', async () => {
+		const player = usePlayerStore();
+		await player.initProgressListener();
+		await player.playRemoteList([cancion('a'), cancion('b')]);
+		player.currentPath = 'subsonic:srv:a';
+		// Arranca el reemplazo: `currentPath` sigue en la `a` hasta que llegue la
+		// instantánea del backend (ventana de lag).
+		invocaciones.length = 0;
+		argumentos.length = 0;
+		await player.advanceQueue();
+		expect(remotasReproducidas()).toEqual(['b']);
+		invocaciones.length = 0;
+		argumentos.length = 0;
+
+		await emit('audio-track-interrupted', 'subsonic:srv:a');
+
+		// Un `stop` acá frenaría la `b` recién arrancada.
+		expect(invocaciones).not.toContain('stop');
 		expect(player.toastNotices).toHaveLength(1);
 	});
 });
