@@ -207,17 +207,27 @@ async function onUnlink() {
 /**
  * Prende o apaga el scrobbling de un servidor de música.
  *
- * El estado que vuelve del backend es el que manda: si la escritura falla, la
- * casilla se vuelve a donde estaba en vez de quedar mostrando algo que no se
- * guardó.
+ * Comparte `lastfmBusy` con el resto de las acciones de Last.fm: sin eso, dos
+ * cambios seguidos son dos pedidos y la respuesta que vuelve segunda pisa a la
+ * primera —o restaura los controles de la cuenta después de que desvincular ya
+ * salió bien—. El estado que vuelve del backend es el que manda: si la escritura
+ * falla, se recarga y la casilla vuelve a donde estaba (el `v-model` la sigue),
+ * en vez de quedar mostrando algo que no se guardó.
  */
 async function onToggleScrobbleRemote(enabled: boolean) {
+	if (lastfmBusy.value) {
+		return;
+	}
+
+	lastfmBusy.value = true;
 	lastfmError.value = null;
 	try {
 		lastfm.value = await setLastfmScrobbleRemote(enabled);
 	} catch (error) {
 		lastfmError.value = String(error);
 		lastfm.value = await getLastfmStatus();
+	} finally {
+		lastfmBusy.value = false;
 	}
 }
 
@@ -310,11 +320,17 @@ const onSeconds = (seconds: number) => {
 					:description="t('settings.lastfmScrobbleRemoteHint')"
 					control-id="lastfm-scrobble-remote"
 				>
+					<!-- `v-model`, no sólo `:model-value`: la casilla de vue-libvasak
+					     mueve su modelo interno al tocarla, y sin un oyente de
+					     `update:modelValue` recargar el valor sin cambios tras un
+					     error no la vuelve a su lugar. Con `v-model` la recarga del
+					     estado sí la restaura. -->
 					<Checkbox
 						id="lastfm-scrobble-remote"
-						:model-value="lastfm.scrobbleRemote"
+						v-model="lastfm.scrobbleRemote"
 						:label="t('settings.lastfmScrobbleRemote')"
 						hide-label
+						:disabled="lastfmBusy"
 						@change="onToggleScrobbleRemote"
 					/>
 				</SettingRow>
