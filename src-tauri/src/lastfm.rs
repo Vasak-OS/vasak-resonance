@@ -783,13 +783,13 @@ mod pruebas {
     #[test]
     fn una_pista_remota_no_se_publica_con_el_ajuste_apagado() {
         assert!(es_fuente_remota("subsonic:1:42"));
-        assert!(!fuente_publicable("subsonic:1:42", || false));
+        assert!(!fuente_publicable(true, || false));
     }
 
     /// Escenario 3: el ajuste encendido habilita las remotas.
     #[test]
     fn una_pista_remota_se_publica_si_se_habilito() {
-        assert!(fuente_publicable("subsonic:1:42", || true));
+        assert!(fuente_publicable(true, || true));
     }
 
     /// Escenario 2: las locales siempre, y sin consultar el ajuste: el camino
@@ -801,11 +801,24 @@ mod pruebas {
             consultas.set(consultas.get() + 1);
             false
         };
-        assert!(fuente_publicable("/home/pato/Musica/tema.mp3", consulta));
+        assert!(fuente_publicable(false, consulta));
         assert_eq!(consultas.get(), 0);
-        assert!(fuente_publicable("/home/pato/Musica/tema.mp3", || {
+        assert!(fuente_publicable(false, || {
             panic!("una local no debe consultar el ajuste")
         }));
+    }
+
+    /// El ajuste se lee al mandar, no al encolar: la misma escucha remota
+    /// (clasificada una sola vez) sale o no según lo que valga el ajuste en el
+    /// momento de preguntar.
+    #[test]
+    fn la_remota_ya_clasificada_sigue_el_ajuste_del_momento_de_mandar() {
+        let es_remota = es_fuente_remota("subsonic:1:42");
+        let ajuste = std::cell::Cell::new(true);
+
+        assert!(fuente_publicable(es_remota, || ajuste.get()));
+        ajuste.set(false);
+        assert!(!fuente_publicable(es_remota, || ajuste.get()));
     }
 
     #[test]

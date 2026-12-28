@@ -207,6 +207,46 @@ describe('la sección de ajustes', () => {
 	});
 
 	/**
+	 * La casilla de las fuentes remotas: tocarla pide el cambio al backend y
+	 * muestra lo que éste devolvió; si falla, vuelve a lo que de verdad está
+	 * guardado en vez de quedar mostrando algo que no se guardó.
+	 */
+	const casilla = (view: Awaited<ReturnType<typeof withStatus>>) =>
+		view.find('input#lastfm-scrobble-remote');
+
+	test('tocar la casilla habilita las remotas y queda tildada', async () => {
+		const view = await withStatus({ configurado: true, usuario: 'pato' });
+		argumentos.length = 0;
+		invocaciones.length = 0;
+		contestar('lastfm_set_scrobble_remote', {
+			configurado: true,
+			usuario: 'pato',
+			scrobble_remoto: true,
+		});
+
+		await casilla(view).setValue(true);
+		await new Promise((done) => setTimeout(done, 10));
+
+		expect(invocaciones).toContain('lastfm_set_scrobble_remote');
+		expect(argumentos[invocaciones.indexOf('lastfm_set_scrobble_remote')]).toEqual({
+			enabled: true,
+		});
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(true);
+	});
+
+	test('si el backend rechaza el cambio, la casilla vuelve a lo guardado y avisa', async () => {
+		const view = await withStatus({ configurado: true, usuario: 'pato' });
+		romper('lastfm_set_scrobble_remote');
+
+		await casilla(view).setValue(true);
+		await new Promise((done) => setTimeout(done, 10));
+
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(false);
+		expect(view.text()).toContain('settings.lastfmError');
+		arreglar('lastfm_set_scrobble_remote');
+	});
+
+	/**
 	 * El nombre entra por `.replace('{0}', …)` y no por `t()`, que en este
 	 * taller no interpola. En las pruebas `t()` devuelve la clave, así que el
 	 * relleno se comprueba sobre el texto de verdad.
