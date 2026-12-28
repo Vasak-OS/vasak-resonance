@@ -134,7 +134,9 @@ fn es_corte_remoto(is_remote: bool, position: Duration, duration: Option<Duratio
 ///
 /// Las muestras van intercaladas por canal, así que un segundo son
 /// `sample_rate * channels`. Sin geometría válida (cero) no hay forma de medir:
-/// devuelve cero, que `es_corte_remoto` trata como «no es un corte».
+/// devuelve cero. Con una duración conocida de más de cinco segundos,
+/// `es_corte_remoto` lee esa posición cero como un corte —lo conservador:
+/// avisar en vez de pasar por terminada una pista que no se pudo medir—.
 fn played_seconds(samples: u64, channels: u16, sample_rate: u32) -> Duration {
     let per_second = sample_rate as u64 * channels as u64;
     if per_second == 0 {

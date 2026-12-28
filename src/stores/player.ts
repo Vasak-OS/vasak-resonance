@@ -622,20 +622,22 @@ export const usePlayerStore = defineStore('player', () => {
 	 * El backend cortó una pista remota que no llegó al final: se cayó la
 	 * conexión con el servidor de música a mitad de la canción.
 	 *
-	 * No se avanza la cola como en un fin normal: la canción no terminó. Se
-	 * detiene y se avisa con un aviso visible (un corte silencioso dejaría al
-	 * usuario sin saber por qué paró la música).
+	 * El backend ya frenó la pista cortada antes de emitir el aviso, y su
+	 * instantánea posterior (con la pista en blanco) limpia el estado del
+	 * frontend. Acá sólo se avisa, de forma visible, para que el corte no sea
+	 * silencioso; **no** se manda otro `stop`: entre que arranca una pista de
+	 * reemplazo y llega su instantánea, `currentPath` todavía apunta a la vieja,
+	 * y un `stop` acá frenaría la nueva. Tampoco se avanza la cola: la canción
+	 * no terminó.
 	 *
-	 * El aviso trae la identidad de la pista cortada: sólo se actúa si es la que
-	 * suena ahora. Un aviso que llega tarde, cuando ya se saltó a otra, no debe
-	 * frenar la nueva —como `handleCrossfadeStarted`, que compara contra la
-	 * cabeza de la cola antes de tocar nada—.
+	 * Si el aviso llega tarde, cuando `currentPath` ya pasó a otra pista, no se
+	 * muestra —como `handleCrossfadeStarted`, que compara contra la cabeza de la
+	 * cola antes de tocar nada—.
 	 */
-	const handleTrackInterrupted = async (interruptedPath: string | null) => {
+	const handleTrackInterrupted = (interruptedPath: string | null) => {
 		if (interruptedPath !== null && interruptedPath !== currentPath.value) {
 			return;
 		}
-		await stopPlayback();
 		showGlobalBadge(t('player.remoteInterrupted'), REMOTE_INTERRUPTED_TOAST_MS, 'warning');
 	};
 
