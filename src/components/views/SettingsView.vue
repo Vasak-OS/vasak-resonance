@@ -210,9 +210,10 @@ async function onUnlink() {
  * Comparte `lastfmBusy` con el resto de las acciones de Last.fm: sin eso, dos
  * cambios seguidos son dos pedidos y la respuesta que vuelve segunda pisa a la
  * primera —o restaura los controles de la cuenta después de que desvincular ya
- * salió bien—. El estado que vuelve del backend es el que manda: si la escritura
- * falla, se recarga y la casilla vuelve a donde estaba (el `v-model` la sigue),
- * en vez de quedar mostrando algo que no se guardó.
+ * salió bien—. Si la escritura falla, revertimos sólo la casilla a donde estaba
+ * (el `v-model` la sigue) sin tocar el resto del estado: no recargamos todo
+ * porque, si esa segunda lectura también fallara, devolvería `OFF` y escondería
+ * la cuenta vinculada junto con el error.
  */
 async function onToggleScrobbleRemote(enabled: boolean) {
 	if (lastfmBusy.value) {
@@ -225,7 +226,7 @@ async function onToggleScrobbleRemote(enabled: boolean) {
 		lastfm.value = await setLastfmScrobbleRemote(enabled);
 	} catch (error) {
 		lastfmError.value = String(error);
-		lastfm.value = await getLastfmStatus();
+		lastfm.value = { ...lastfm.value, scrobbleRemote: !enabled };
 	} finally {
 		lastfmBusy.value = false;
 	}

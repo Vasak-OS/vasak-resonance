@@ -645,10 +645,12 @@ pub fn contar(
     };
 
     // De qué fuente viene lo que suena. El `path` del «suena ahora» es el
-    // `public_id` remoto (`subsonic:…`) o la ruta del archivo local. El corte por
-    // fuente NO se aplica acá: se guarda el origen y se decide al mandar (ver
-    // `atender`), para que el momento de arranque se siga llevando aunque la
-    // remota termine no saliendo, y para que apagar el ajuste frene lo encolado.
+    // `public_id` remoto (`subsonic:…`) o la ruta del archivo local. Cortamos por
+    // fuente en las DOS puntas: acá al encolar —con el ajuste apagado no encolamos
+    // escuchas remotas, así prenderlo después no libera reproducción anterior al
+    // consentimiento— y en `atender` al mandar —así apagarlo frena lo ya encolado—.
+    // El momento de arranque (`COMENZO_EN`) se guarda antes del corte, para que se
+    // siga llevando aunque la escucha remota no salga.
     let es_remota = es_fuente_remota(&sonando.path);
 
     let ahora = std::time::SystemTime::now()
@@ -670,6 +672,13 @@ pub fn contar(
         *guardado = Some(momento);
         momento
     };
+
+    // Corte por fuente al encolar (ver la nota de arriba). El `COMENZO_EN` ya quedó
+    // guardado; sólo frenamos que esto entre a la cola. `atender` vuelve a chequear
+    // al mandar. Se evalúa sólo en eventos (empezó / anotada), no en cada cursada.
+    if !fuente_publicable(es_remota, scrobble_remoto_habilitado) {
+        return;
+    }
 
     let Some(escucha) = escucha_publicable(
         &sonando.artist,
