@@ -221,6 +221,7 @@ pub fn run() {
             commands::lastfm::lastfm_start_authorization,
             commands::lastfm::lastfm_finish_authorization,
             commands::lastfm::lastfm_disconnect,
+            commands::lastfm::lastfm_set_scrobble_remote,
             commands::modos::set_playback_modes,
             commands::discord::clear_discord_presence,
             commands::webkit::tune_webview,

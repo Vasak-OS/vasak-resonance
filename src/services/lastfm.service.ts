@@ -10,6 +10,12 @@ import { invoke } from '@tauri-apps/api/core';
 export interface LastfmStatus {
 	configured: boolean;
 	user: string | null;
+	/**
+	 * Si las escuchas de un servidor de música (Subsonic) también se publican.
+	 * Apagado por omisión: conectar una biblioteca remota no empieza a escribir
+	 * en el perfil de nadie sin que lo pidan.
+	 */
+	scrobbleRemote: boolean;
 }
 
 /**
@@ -20,12 +26,17 @@ export interface LastfmStatus {
 interface LastfmStatusWire {
 	configurado?: boolean;
 	usuario?: string | null;
+	scrobble_remoto?: boolean;
 }
 
-const OFF: LastfmStatus = { configured: false, user: null };
+const OFF: LastfmStatus = { configured: false, user: null, scrobbleRemote: false };
 
 function fromWire(wire: LastfmStatusWire | null | undefined): LastfmStatus {
-	return { configured: Boolean(wire?.configurado), user: wire?.usuario ?? null };
+	return {
+		configured: Boolean(wire?.configurado),
+		user: wire?.usuario ?? null,
+		scrobbleRemote: Boolean(wire?.scrobble_remoto),
+	};
 }
 
 /**
@@ -60,4 +71,14 @@ export async function finishLastfmAuthorization(token: string): Promise<LastfmSt
 /** Deja de mandar escuchas y olvida la sesión. */
 export async function unlinkLastfm(): Promise<LastfmStatus> {
 	return fromWire(await invoke<LastfmStatusWire>('lastfm_disconnect'));
+}
+
+/**
+ * Enciende o apaga el scrobbling de un servidor de música (Subsonic).
+ *
+ * Las escuchas locales no cambian; esto decide sólo las remotas, que vienen
+ * apagadas. Devuelve el estado ya actualizado.
+ */
+export async function setLastfmScrobbleRemote(enabled: boolean): Promise<LastfmStatus> {
+	return fromWire(await invoke<LastfmStatusWire>('lastfm_set_scrobble_remote', { enabled }));
 }

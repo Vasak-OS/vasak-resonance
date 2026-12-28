@@ -47,6 +47,17 @@ const ESPERA_DE_RED: Duration = Duration::from_secs(10);
 const CLAVE_DE_SESION: &str = "lastfm_session_key";
 const CLAVE_DE_USUARIO: &str = "lastfm_username";
 
+/// Si las escuchas de fuentes remotas también se publican, en la misma tabla.
+const CLAVE_SCROBBLE_REMOTO: &str = "lastfm_scrobble_remote";
+
+/// El prefijo de una ruta de reproducción remota.
+///
+/// Es el `public_id` que el backend le arma a una pista de servidor
+/// (`subsonic:<fuente>:<id>`); un archivo local es, en cambio, una ruta del
+/// sistema. Es el mismo prefijo con que la ventana reconoce lo mismo
+/// (`REMOTE_PATH_PREFIX`, en `playerQueue.ts`): si cambia uno, cambia el otro.
+const PREFIJO_FUENTE_REMOTA: &str = "subsonic:";
+
 /// Una escucha, lista para mandar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Escucha {
@@ -75,6 +86,10 @@ pub struct Estado {
     pub configurado: bool,
     /// Con quién está vinculado, si lo está.
     pub usuario: Option<String>,
+    /// Si las escuchas de fuentes remotas —un servidor Subsonic— también se
+    /// publican. Apagado por omisión: conectar una biblioteca remota no empieza
+    /// a escribir en el perfil de nadie sin que lo pidan.
+    pub scrobble_remoto: bool,
 }
 
 /// Qué escucha se puede mandar, y cuál no.
@@ -110,6 +125,27 @@ fn utilizable(valor: &str, relleno: &str) -> Option<String> {
     }
 
     Some(valor.to_string())
+}
+
+/// Si lo que suena viene de una fuente remota —un servidor de música— y no de un
+/// archivo local de la biblioteca.
+pub fn es_fuente_remota(path: &str) -> bool {
+    path.starts_with(PREFIJO_FUENTE_REMOTA)
+}
+
+/// Si una escucha de esta fuente se puede publicar en Last.fm.
+///
+/// Las locales, siempre: son la biblioteca que la persona armó, tema por tema.
+/// Las remotas, sólo si alguien lo habilitó a propósito —una biblioteca Subsonic
+/// recién conectada no empieza a escribir en el perfil de Last.fm sin que lo
+/// pidan—. Era lo que faltaba: las remotas entran al mismo snapshot de
+/// reproducción que las locales, y hasta acá el suscriptor no las distinguía.
+///
+/// `remotas_habilitadas` es perezoso a propósito: para una ruta local no se lo
+/// consulta, así que el camino común —un archivo del disco— no toca la base por
+/// esto.
+pub fn fuente_publicable(path: &str, remotas_habilitadas: impl FnOnce() -> bool) -> bool {
+    !es_fuente_remota(path) || remotas_habilitadas()
 }
 
 /// La firma que Last.fm pide en cada llamada.
@@ -260,6 +296,38 @@ fn guardar_sesion(sesion: Option<&Sesion>) -> Result<(), String> {
     transaccion
         .commit()
         .map_err(|error| format!("No se pudo guardar la sesión de Last.fm: {error}"))
+}
+
+/// Si está habilitado publicar las escuchas de fuentes remotas.
+///
+/// Apagado salvo que la fila exista y esté encendida: es el lado seguro.
+/// Conectar una biblioteca remota no debería empezar a scrobblear sin un pedido
+/// explícito, y un problema para leer la base tampoco debería encenderlo solo.
+fn scrobble_remoto_habilitado() -> bool {
+    let Ok(db_path) = crate::db::get_database_path() else {
+        return false;
+    };
+    let Ok(conn) = crate::db::open_database(&db_path) else {
+        return false;
+    };
+
+    scrobble_remoto_de(crate::db::get_setting(&conn, CLAVE_SCROBBLE_REMOTO).as_deref())
+}
+
+/// La lectura del valor guardado, sin tocar la base, para poder probarla.
+///
+/// Sólo `"1"` enciende: cualquier otra cosa —ausente, vacío, `"0"`, basura—
+/// deja el scrobbling remoto apagado, que es el lado seguro.
+pub fn scrobble_remoto_de(valor: Option<&str>) -> bool {
+    matches!(valor.map(str::trim), Some("1"))
+}
+
+/// Enciende o apaga el scrobbling de las fuentes remotas.
+pub fn set_scrobble_remoto(habilitado: bool) -> Result<(), String> {
+    let db_path = crate::db::get_database_path()?;
+    let conn = crate::db::open_database(&db_path)?;
+
+    crate::db::set_setting(&conn, CLAVE_SCROBBLE_REMOTO, if habilitado { "1" } else { "0" })
 }
 
 /// El que habla con la API.
@@ -551,6 +619,15 @@ pub fn contar(
         return;
     };
 
+    // Una fuente remota no se publica salvo que alguien lo haya habilitado. Una
+    // biblioteca Subsonic recién conectada entra al mismo snapshot que la local,
+    // y sin este corte el suscriptor las mandaba igual, sin distinguir fuente.
+    // Las locales siguen como siempre; el `path` del «suena ahora» es el
+    // `public_id` remoto (`subsonic:…`) o la ruta del archivo.
+    if !fuente_publicable(&sonando.path, scrobble_remoto_habilitado) {
+        return;
+    }
+
     let ahora = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|desde| desde.as_secs() as i64)
@@ -595,6 +672,7 @@ pub fn estado() -> Estado {
     Estado {
         configurado: enlace().is_some(),
         usuario: sesion_guardada().map(|sesion| sesion.usuario),
+        scrobble_remoto: scrobble_remoto_habilitado(),
     }
 }
 

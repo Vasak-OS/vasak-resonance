@@ -17,6 +17,7 @@ import {
 	finishLastfmAuthorization,
 	getLastfmStatus,
 	type LastfmStatus,
+	setLastfmScrobbleRemote,
 	startLastfmAuthorization,
 	unlinkLastfm,
 } from '@/services/lastfm.service';
@@ -203,6 +204,23 @@ async function onUnlink() {
 	}
 }
 
+/**
+ * Prende o apaga el scrobbling de un servidor de música.
+ *
+ * El estado que vuelve del backend es el que manda: si la escritura falla, la
+ * casilla se vuelve a donde estaba en vez de quedar mostrando algo que no se
+ * guardó.
+ */
+async function onToggleScrobbleRemote(enabled: boolean) {
+	lastfmError.value = null;
+	try {
+		lastfm.value = await setLastfmScrobbleRemote(enabled);
+	} catch (error) {
+		lastfmError.value = String(error);
+		lastfm.value = await getLastfmStatus();
+	}
+}
+
 const secondsLabel = computed(() =>
 	t(settings.crossfadeSeconds === 1 ? 'settings.secondsOne' : 'settings.secondsOther').replace(
 		'{0}',
@@ -273,16 +291,34 @@ const onSeconds = (seconds: number) => {
 		     peor que no tenerla. Igual que la presencia en Discord. -->
 		<section v-if="step !== 'hidden'" :aria-label="t('settings.lastfmGroup')">
 		<ConfigSection :title="t('settings.lastfmGroup')" :description="t('settings.lastfmHint')" as="h2" class="gap-3">
-			<div v-if="step === 'linked'" class="flex min-w-0 flex-wrap items-center justify-between gap-4">
-				<span class="min-w-0 break-words text-sm text-tx-main">{{ linkedAs }}</span>
-				<ActionButton
-					:label="t('settings.lastfmUnlink')"
-					variant="secondary"
-					size="sm"
-					:disabled="lastfmBusy"
-					@click="onUnlink"
-				/>
-			</div>
+			<template v-if="step === 'linked'">
+				<div class="flex min-w-0 flex-wrap items-center justify-between gap-4">
+					<span class="min-w-0 break-words text-sm text-tx-main">{{ linkedAs }}</span>
+					<ActionButton
+						:label="t('settings.lastfmUnlink')"
+						variant="secondary"
+						size="sm"
+						:disabled="lastfmBusy"
+						@click="onUnlink"
+					/>
+				</div>
+
+				<!-- Las escuchas locales se publican siempre; esto decide sólo las
+				     de un servidor de música, que vienen apagadas. -->
+				<SettingRow
+					:label="t('settings.lastfmScrobbleRemote')"
+					:description="t('settings.lastfmScrobbleRemoteHint')"
+					control-id="lastfm-scrobble-remote"
+				>
+					<Checkbox
+						id="lastfm-scrobble-remote"
+						:model-value="lastfm.scrobbleRemote"
+						:label="t('settings.lastfmScrobbleRemote')"
+						hide-label
+						@change="onToggleScrobbleRemote"
+					/>
+				</SettingRow>
+			</template>
 
 			<div v-else-if="step === 'authorizing'" class="grid gap-2">
 				<p class="text-sm text-tx-main">{{ t('settings.lastfmAuthorizing') }}</p>

@@ -181,6 +181,8 @@ settings:
   lastfmCancel: Cancelar
   lastfmLinkedAs: "Vinculado como {0}"
   lastfmUnlink: Desvincular
+  lastfmScrobbleRemote: Scrobblear lo de un servidor de música
+  lastfmScrobbleRemoteHint: "Apagado por omisión. Tu biblioteca siempre se scrobblea; prendé esto para mandar también lo que escuches de un servidor Subsonic o Navidrome conectado."
   lastfmError: "No se pudo vincular la cuenta: {0}"
   serverGroup: Servidor de música
   serverHint: Conectá un servidor Subsonic o Navidrome propio para escuchar su biblioteca. La contraseña se guarda en el llavero del sistema.
