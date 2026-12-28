@@ -2,7 +2,7 @@ use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -94,6 +94,56 @@ const IDLE_TICK: Duration = Duration::from_millis(500);
 /// eight steps over four seconds is audible as stairs. 25 ms gives 160 steps,
 /// smooth to the ear and still nothing next to the cost of decoding.
 const FADE_TICK: Duration = Duration::from_millis(25);
+
+/// Margen por debajo de la duración conocida para tomar el fin de una pista
+/// remota como un corte de red y no como un fin normal.
+///
+/// Absorbe el desfase habitual entre la duración que declara el servidor y lo
+/// que de verdad dura el audio (metadatos redondeados, un par de cuadros de
+/// más o de menos): una pista que terminó a menos de esto del final se cuenta
+/// como terminada; una que quedó más corta, como cortada. Ver
+/// [`es_corte_remoto`].
+const TOLERANCIA_CORTE: Duration = Duration::from_secs(5);
+
+/// Si una pista remota terminó por un corte de red en vez de llegar al final.
+///
+/// Una pista remota llega por una tubería de ffmpeg; cuando ffmpeg sale, el
+/// sink se vacía y el bucle la da por terminada. Pero el código de salida de
+/// ffmpeg no distingue el fin normal del corte: al escribir a una tubería el
+/// multiplexor cierra bien lo que alcanzó y ffmpeg sale con cero igual (se
+/// verificó con ffmpeg 9.1). La señal fiable es la posición: una pista remota
+/// de duración conocida que se cortó dejó de sonar mucho antes del final.
+///
+/// La `position` es el audio reproducido de verdad ([`played_seconds`]), no el
+/// reloj de pared: así un tramo de red lenta antes del corte no empuja la
+/// posición hasta el final y hace pasar por «terminada» una pista corta.
+///
+/// Sólo aplica a pistas remotas de duración conocida (`is_remote`): una radio
+/// no tiene final, y un archivo local no se corta por red. `reconnect`
+/// (ver [`AudioManager::remote_concat_script`]) ya retoma los cortes
+/// recuperables; esto atrapa los que no —el servidor que se fue, o un stream
+/// transcodificado sin `Range` que no se puede retomar—.
+fn es_corte_remoto(is_remote: bool, position: Duration, duration: Option<Duration>) -> bool {
+    match duration {
+        Some(dur) if is_remote && dur > TOLERANCIA_CORTE => position + TOLERANCIA_CORTE < dur,
+        _ => false,
+    }
+}
+
+/// Segundos de audio reproducido a partir de las muestras que rodio consumió.
+///
+/// Las muestras van intercaladas por canal, así que un segundo son
+/// `sample_rate * channels`. Sin geometría válida (cero) no hay forma de medir:
+/// devuelve cero. Con una duración conocida de más de cinco segundos,
+/// `es_corte_remoto` lee esa posición cero como un corte —lo conservador:
+/// avisar en vez de pasar por terminada una pista que no se pudo medir—.
+fn played_seconds(samples: u64, channels: u16, sample_rate: u32) -> Duration {
+    let per_second = sample_rate as u64 * channels as u64;
+    if per_second == 0 {
+        return Duration::ZERO;
+    }
+    Duration::from_secs_f64(samples as f64 / per_second as f64)
+}
 
 /// Escribe una línea de diagnóstico si `VASAK_RESONANCE_TRACE` está puesta.
 fn traza(mensaje: &str) {
@@ -365,6 +415,13 @@ struct StreamSource {
     pos: usize,
     channels: u16,
     sample_rate: u32,
+    /// Muestras que rodio ya tiró de esta fuente para reproducir, el audio de
+    /// verdad consumido. Es la base de [`Playback::played_duration`], que mide
+    /// cuánto se escuchó sin contar el tiempo que la red estuvo trabada. Se
+    /// suma por bloque al rellenar: ir muestra por muestra sería un atómico por
+    /// cada una (decenas de miles por segundo) para una resolución que no hace
+    /// falta —el margen del corte es de segundos—.
+    played_samples: Arc<AtomicU64>,
 }
 
 impl Iterator for StreamSource {
@@ -373,6 +430,8 @@ impl Iterator for StreamSource {
         if self.pos >= self.current.len() {
             match self.rx.recv() {
                 Ok(v) => {
+                    self.played_samples
+                        .fetch_add(v.len() as u64, Ordering::Relaxed);
                     self.current = v;
                     self.pos = 0;
                 }
@@ -415,9 +474,28 @@ struct Playback {
     child: std::process::Child,
     decoder: Option<thread::JoinHandle<()>>,
     active: Arc<AtomicBool>,
+    /// Compartido con la `StreamSource`: las muestras que rodio ya reprodujo.
+    played_samples: Arc<AtomicU64>,
+    channels: u16,
+    sample_rate: u32,
 }
 
 impl Playback {
+    /// Cuánto audio se escuchó de verdad, por las muestras que rodio tiró de la
+    /// fuente, **sin** contar el tiempo que la red estuvo trabada reconectando.
+    ///
+    /// El reloj de pared (`started_at.elapsed()`) sigue corriendo mientras
+    /// ffmpeg reintenta y el sink se vacía, así que usarlo para decidir si una
+    /// pista remota se cortó daría un falso «terminó» cuando un tramo de red
+    /// lenta empuja la posición hasta el final estando el audio corto. Las
+    /// muestras consumidas no: sólo avanzan cuando suena audio. Cuando el sink
+    /// queda vacío (`drained`), esto equivale a todo el audio que ffmpeg llegó
+    /// a entregar.
+    fn played_duration(&self) -> Duration {
+        let samples = self.played_samples.load(Ordering::Relaxed);
+        played_seconds(samples, self.channels, self.sample_rate)
+    }
+
     /// Kills ffmpeg and joins the decoder thread.
     fn shutdown(mut self) {
         self.active.store(false, Ordering::SeqCst);
@@ -776,12 +854,14 @@ impl AudioManager {
             }
         });
 
+        let played_samples = Arc::new(AtomicU64::new(0));
         let source = StreamSource {
             rx: pcm_rx,
             current: Vec::new(),
             pos: 0,
             channels,
             sample_rate,
+            played_samples: played_samples.clone(),
         };
         let sink = Sink::try_new(&self.stream_handle)
             .map_err(|e| format!("No se pudo crear sink: {e}"))?;
@@ -794,6 +874,9 @@ impl AudioManager {
             child: child.into_inner(),
             decoder: Some(decoder_handle),
             active,
+            played_samples,
+            channels,
+            sample_rate,
         })
     }
 
@@ -907,6 +990,44 @@ impl AudioManager {
         ))
     }
 
+    /// Como [`Self::stream_concat_script`], pero con reconexión automática, para
+    /// una pista remota.
+    ///
+    /// Una pista remota pausada deja la conexión http ociosa: el sink frena a
+    /// ffmpeg por contrapresión, ffmpeg deja de leer del socket, y un proxy
+    /// inverso (`proxy_read_timeout`/`proxy_send_timeout` de nginx) o el propio
+    /// servidor pueden cerrarla. Al reanudar, ffmpeg leía EOF y la pista se daba
+    /// por terminada antes de tiempo. `reconnect` hace que ffmpeg vuelva a pedir
+    /// desde el byte donde quedó (una petición con `Range`) en vez de rendirse.
+    ///
+    /// Esto **sirve cuando el servidor respeta `Range`** —que es el caso normal
+    /// de Subsonic/Navidrome, que entregan el archivo original sin transcodificar
+    /// cuando no se pide un formato—. La respuesta trae `Content-Range`, el
+    /// handle de http queda como buscable, y `reconnect` solo retoma desde el
+    /// byte donde quedó (verificado con ffmpeg 9.1: tras un corte a la mitad, la
+    /// re-petición con `Range` recupera el archivo entero).
+    ///
+    /// **Va `reconnect` solo, sin `reconnect_streamed`, a propósito.** Con un
+    /// stream sin `Range` (transcodificado en vivo) el handle queda como
+    /// «streamed», y ahí `reconnect_streamed` reconectaría desde el byte 0: el
+    /// servidor reenvía el archivo entero, ffmpeg lo decodifica de nuevo y el
+    /// corte nunca llega al final —la pista se repetiría en vez de avisarse—.
+    /// Sin esa opción, un corte sin `Range` termina en EOF y lo detecta
+    /// [`Self::fue_corte_remoto`], que es lo que queremos. `reconnect_delay_max`
+    /// acota cuánto reintenta contra un servidor caído antes de rendirse, para
+    /// que el corte se avise pronto en vez de colgar el reintento hasta el tope
+    /// por omisión (120 s).
+    ///
+    /// Las directivas van como `option` **de la entrada**, no en el argv: a
+    /// través de `concat` las opciones del argv no llegan a la conexión http
+    /// anidada, pero la directiva `option` sí (verificado con ffmpeg 9.1).
+    fn remote_concat_script(url: &str) -> Result<String, String> {
+        let base = Self::stream_concat_script(url)?;
+        Ok(format!(
+            "{base}option reconnect 1\noption reconnect_delay_max 2\n"
+        ))
+    }
+
     fn play_stream_blocking(&mut self, url: &str, station_name: &str) -> Result<(), String> {
         self.shutdown_all();
 
@@ -949,7 +1070,7 @@ impl AudioManager {
     fn play_remote_blocking(&mut self, track: &RemotePlayback) -> Result<(), String> {
         self.shutdown_all();
 
-        let script = Self::stream_concat_script(&track.url)?;
+        let script = Self::remote_concat_script(&track.url)?;
         let playback =
             self.spawn_playback(&Self::stream_ffmpeg_args(), self.volume, Some(&script))?;
         self.current = Some(playback);
@@ -1381,6 +1502,24 @@ impl AudioManager {
         }
     }
 
+    /// Si la pista que acaba de terminar se cortó por red en vez de llegar al
+    /// final. Sólo tiene sentido llamarla cuando [`Self::track_finished`] dio
+    /// `true`, y antes de `stop` (que borra la duración y la bandera). Ver
+    /// [`es_corte_remoto`].
+    ///
+    /// La posición es el audio reproducido de verdad
+    /// ([`Playback::played_duration`]), no el reloj de pared: así un tramo de
+    /// red lenta antes del corte no infla la posición hasta hacer pasar por
+    /// «terminada» una pista a la que le faltaba audio.
+    fn fue_corte_remoto(&self) -> bool {
+        let position = self
+            .current
+            .as_ref()
+            .map(Playback::played_duration)
+            .unwrap_or_default();
+        es_corte_remoto(self.is_remote_stream, position, self.current_duration)
+    }
+
     fn current_position_duration(&self) -> Duration {
         let mut position = self.paused_position;
 
@@ -1585,8 +1724,18 @@ fn run_audio_loop(
                         .current_path
                         .as_ref()
                         .map(|path| path.to_string_lossy().to_string());
+                    // Se mira antes de `stop`, que borra la duración y la
+                    // bandera de remota de las que depende la decisión.
+                    let corte = manager.fue_corte_remoto();
                     let _ = manager.stop();
-                    let _ = app_handle.emit("audio-track-finished", finished);
+                    if corte {
+                        // Una pista remota que se cortó a mitad: se avisa en vez
+                        // de pasar como si hubiera terminado, para que la ventana
+                        // no avance la cola como en un fin normal.
+                        let _ = app_handle.emit("audio-track-interrupted", finished);
+                    } else {
+                        let _ = app_handle.emit("audio-track-finished", finished);
+                    }
                 }
 
                 publish_snapshot(
@@ -2077,5 +2226,125 @@ mod tests {
         reap_child(&mut child);
         // Repetirlo no entra en pánico aunque `kill` falle.
         reap_child(&mut child);
+    }
+
+    #[test]
+    fn la_pista_remota_reconecta_tras_una_pausa_larga() {
+        let script =
+            AudioManager::remote_concat_script("http://nas/rest/stream?id=7").expect("URL válida");
+
+        assert!(script.contains("option reconnect 1\n"));
+        assert!(script.contains("option reconnect_delay_max 2\n"));
+        // Sin `reconnect_streamed`: con un servidor sin `Range` reconectaría
+        // desde el byte 0 y la pista se repetiría en vez de avisarse el corte.
+        assert!(!script.contains("reconnect_streamed"));
+        // Conserva lo de siempre: la URL y el tiempo de espera de lectura.
+        assert!(script.contains("file 'http://nas/rest/stream?id=7'"));
+        assert!(script.contains("option rw_timeout 15000000"));
+    }
+
+    #[test]
+    fn las_muestras_reproducidas_se_convierten_en_segundos() {
+        // Estéreo a 44100 Hz: un segundo son 88200 muestras intercaladas.
+        assert_eq!(played_seconds(88_200, 2, 44_100), Duration::from_secs(1));
+        assert_eq!(played_seconds(8_000, 2, 8_000), Duration::from_millis(500));
+        assert_eq!(played_seconds(0, 2, 44_100), Duration::ZERO);
+    }
+
+    #[test]
+    fn sin_geometria_de_audio_no_se_mide_nada() {
+        assert_eq!(played_seconds(1_000, 0, 44_100), Duration::ZERO);
+        assert_eq!(played_seconds(1_000, 2, 0), Duration::ZERO);
+    }
+
+    #[test]
+    fn la_fuente_cuenta_las_muestras_que_rodio_consumio() {
+        let (tx, rx) = mpsc::channel::<Vec<f32>>();
+        let played = Arc::new(AtomicU64::new(0));
+        let mut source = StreamSource {
+            rx,
+            current: Vec::new(),
+            pos: 0,
+            channels: 2,
+            sample_rate: 44_100,
+            played_samples: played.clone(),
+        };
+        tx.send(vec![0.1; 10]).unwrap();
+        tx.send(vec![0.2; 7]).unwrap();
+        tx.send(vec![0.3; 5]).unwrap();
+        drop(tx);
+
+        let mut entregadas = 0;
+        while source.next().is_some() {
+            entregadas += 1;
+        }
+
+        assert_eq!(entregadas, 22);
+        assert_eq!(played.load(Ordering::Relaxed), 22);
+    }
+
+    #[test]
+    fn la_radio_no_reconecta() {
+        // Una radio en vivo no se retoma desde un offset: reconectar la dejaría
+        // reintentando en vez de avisar el corte.
+        let script = AudioManager::stream_concat_script("http://radio/live").expect("URL válida");
+
+        assert!(!script.contains("reconnect"));
+        assert!(script.contains("option rw_timeout 15000000"));
+    }
+
+    #[test]
+    fn la_pista_remota_rechaza_los_caracteres_de_control_como_la_radio() {
+        for url in [
+            "http://h/x\nfile 'file:///etc/passwd'",
+            "http://h/x\roption x 1",
+        ] {
+            assert!(
+                AudioManager::remote_concat_script(url).is_err(),
+                "tenía que rechazar {url:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn una_remota_cortada_a_mitad_es_un_corte() {
+        let dur = Some(Duration::from_secs(180));
+        assert!(es_corte_remoto(true, Duration::from_secs(60), dur));
+    }
+
+    #[test]
+    fn una_remota_que_llego_al_final_no_es_un_corte() {
+        let dur = Some(Duration::from_secs(180));
+        assert!(!es_corte_remoto(true, Duration::from_secs(178), dur));
+        assert!(!es_corte_remoto(true, Duration::from_secs(180), dur));
+    }
+
+    #[test]
+    fn una_pista_local_nunca_es_un_corte_remoto() {
+        let dur = Some(Duration::from_secs(180));
+        assert!(!es_corte_remoto(false, Duration::from_secs(60), dur));
+    }
+
+    #[test]
+    fn sin_duracion_conocida_no_es_un_corte() {
+        // Una radio no tiene final: no se puede saber si se cortó antes de él.
+        assert!(!es_corte_remoto(true, Duration::from_secs(60), None));
+    }
+
+    #[test]
+    fn una_pista_muy_corta_no_es_un_corte() {
+        for segundos in [0, 3, 5] {
+            let dur = Some(Duration::from_secs(segundos));
+            assert!(!es_corte_remoto(true, Duration::ZERO, dur));
+        }
+    }
+
+    #[test]
+    fn el_borde_de_la_tolerancia_cuenta_como_final() {
+        let dur = Some(Duration::from_secs(180));
+        // position + 5 s == duración: dentro de la tolerancia.
+        assert!(!es_corte_remoto(true, Duration::from_secs(175), dur));
+        // Un segundo más lejos del final: ya es un corte.
+        assert!(es_corte_remoto(true, Duration::from_secs(174), dur));
     }
 }

@@ -11,10 +11,12 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { Slider } from '@vasakgroup/vue-libvasak';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import PlaybackWaves from '@/components/player/PlaybackWaves.vue';
+import { usePlayerStore } from '@/stores/player';
 
 const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
 let view: VueWrapper | null = null;
@@ -52,5 +54,30 @@ describe('la onda de la barra', () => {
 
 	test('sin medir todavía, las de siempre', async () => {
 		expect(await barsAt(0)).toBe(110);
+	});
+});
+
+describe('la barra de búsqueda de la pista', () => {
+	const montarCon = async (path: string | null) => {
+		const player = usePlayerStore();
+		player.currentPath = path;
+		player.durationSeconds = 180;
+		view = mount(PlaybackWaves);
+		await nextTick();
+		return view.findComponent(Slider);
+	};
+
+	test('en una pista remota queda deshabilitada', async () => {
+		const barra = await montarCon('subsonic:srv:a');
+
+		expect(barra.exists()).toBe(true);
+		expect(barra.props('disabled')).toBe(true);
+	});
+
+	test('en una pista local sigue habilitada', async () => {
+		const barra = await montarCon('/m/local.mp3');
+
+		expect(barra.exists()).toBe(true);
+		expect(barra.props('disabled')).toBeFalsy();
 	});
 });

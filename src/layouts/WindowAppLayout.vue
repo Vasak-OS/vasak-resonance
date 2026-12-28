@@ -2,13 +2,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
-import {
-	ActionButton,
-	ThemeIcon,
-	ToastArea,
-	type ToastNotice,
-	WindowFrame,
-} from '@vasakgroup/vue-libvasak';
+import { ActionButton, ThemeIcon, ToastArea, WindowFrame } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterView, useRoute } from 'vue-router';
 import AudioDropOverlay from '@/components/layout/AudioDropOverlay.vue';
@@ -65,19 +59,6 @@ watch(
 
 const libraryLabel = computed(() =>
 	libraryOpen.value ? t('window.hideLibrary') : t('window.showLibrary')
-);
-
-/** El aviso de la ventana —«agregado a favoritos», «en la cola»— como aviso de la librería. */
-const toasts = computed<ToastNotice[]>(() =>
-	playerStore.globalBadgeMessage
-		? [
-				{
-					id: playerStore.globalBadgeMessage,
-					message: playerStore.globalBadgeMessage,
-					tone: 'info',
-				},
-			]
-		: []
 );
 
 onMounted(async () => {
@@ -165,7 +146,7 @@ onUnmounted(() => {
 
 			<AudioDropOverlay :is-active="playerStore.isDragOver" />
 
-			<ToastArea :toasts="toasts" position="bottom-center" />
+			<ToastArea :toasts="playerStore.toastNotices" position="bottom-center" />
 
 			<div
 				ref="row"

@@ -14,11 +14,12 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { WindowControls, WindowFrame } from '@vasakgroup/vue-libvasak';
+import { ToastArea, WindowControls, WindowFrame } from '@vasakgroup/vue-libvasak';
 import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import MiniPlayer from '@/components/player/MiniPlayer.vue';
 import WindowAppLayout from '@/layouts/WindowAppLayout.vue';
+import { usePlayerStore } from '@/stores/player';
 import { invocaciones, laVentanaRecibio, olvidarTodo, romper } from './dobles';
 
 /** La configuración de las ventanas, tal como la lee Tauri al abrirlas. */
@@ -147,5 +148,24 @@ describe('la ventana del mini reproductor', () => {
 		const conf = configuracion.app.windows.find((v) => v.label === 'mini-player');
 
 		expect(conf?.visible).toBe(false);
+	});
+});
+
+describe('el aviso transitorio del reproductor', () => {
+	test.each([
+		['la ventana grande', abrirLaGrande],
+		['el mini reproductor', abrirElMini],
+	])('%s lo dibuja con el aviso del store', async (_nombre, abrir) => {
+		const ventana = abrir();
+		const area = ventana.findComponent(ToastArea);
+		expect(area.exists()).toBe(true);
+		expect(area.props('toasts')).toEqual([]);
+
+		usePlayerStore().showGlobalBadge('player.remoteInterrupted', 6000, 'warning');
+		await ventana.vm.$nextTick();
+
+		expect(area.props('toasts')).toEqual([
+			expect.objectContaining({ message: 'player.remoteInterrupted', tone: 'warning' }),
+		]);
 	});
 });

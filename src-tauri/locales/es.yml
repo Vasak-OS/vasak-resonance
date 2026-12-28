@@ -96,6 +96,7 @@ player:
   pauseError: "No se pudo pausar: {0}"
   resumeError: "No se pudo reanudar: {0}"
   seekError: "No se pudo mover la reproducción: {0}"
+  remoteInterrupted: Se cortó la conexión con el servidor de música, así que la canción se detuvo antes de terminar.
   volumeError: "No se pudo ajustar el volumen: {0}"
   stopError: "No se pudo detener la reproducción: {0}"
 playlists:

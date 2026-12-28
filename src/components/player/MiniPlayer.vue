@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
-import { WindowFrame } from '@vasakgroup/vue-libvasak';
+import { ToastArea, WindowFrame } from '@vasakgroup/vue-libvasak';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import PlaybackWaves from '@/components/player/PlaybackWaves.vue';
 import PlayerBackground from '@/components/player/PlayerBackground.vue';
@@ -149,5 +149,8 @@ onUnmounted(() => {
 			<PlaybackWaves class="mt-2" :steps="72" bar-height="h-3" :floor-paused="2" :floor-playing="4" :amplitude="7" />
 		</div>
 		</div>
+		<!-- El mismo aviso transitorio que la ventana grande: acá se ve un corte
+		     de red de una pista remota, que si no quedaría sin avisar. -->
+		<ToastArea :toasts="playerStore.toastNotices" position="top-center" />
 	</WindowFrame>
 </template>
