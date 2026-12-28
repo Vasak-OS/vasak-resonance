@@ -47,6 +47,17 @@ const ESPERA_DE_RED: Duration = Duration::from_secs(10);
 const CLAVE_DE_SESION: &str = "lastfm_session_key";
 const CLAVE_DE_USUARIO: &str = "lastfm_username";
 
+/// Si las escuchas de fuentes remotas también se publican, en la misma tabla.
+const CLAVE_SCROBBLE_REMOTO: &str = "lastfm_scrobble_remote";
+
+/// El prefijo de una ruta de reproducción remota.
+///
+/// Es el `public_id` que el backend le arma a una pista de servidor
+/// (`subsonic:<fuente>:<id>`); un archivo local es, en cambio, una ruta del
+/// sistema. Es el mismo prefijo con que la ventana reconoce lo mismo
+/// (`REMOTE_PATH_PREFIX`, en `playerQueue.ts`): si cambia uno, cambia el otro.
+const PREFIJO_FUENTE_REMOTA: &str = "subsonic:";
+
 /// Una escucha, lista para mandar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Escucha {
@@ -75,6 +86,10 @@ pub struct Estado {
     pub configurado: bool,
     /// Con quién está vinculado, si lo está.
     pub usuario: Option<String>,
+    /// Si las escuchas de fuentes remotas —un servidor Subsonic— también se
+    /// publican. Apagado por omisión: conectar una biblioteca remota no empieza
+    /// a escribir en el perfil de nadie sin que lo pidan.
+    pub scrobble_remoto: bool,
 }
 
 /// Qué escucha se puede mandar, y cuál no.
@@ -110,6 +125,31 @@ fn utilizable(valor: &str, relleno: &str) -> Option<String> {
     }
 
     Some(valor.to_string())
+}
+
+/// Si lo que suena viene de una fuente remota —un servidor de música— y no de un
+/// archivo local de la biblioteca.
+pub fn es_fuente_remota(path: &str) -> bool {
+    path.starts_with(PREFIJO_FUENTE_REMOTA)
+}
+
+/// Si una escucha se puede publicar en Last.fm según su fuente.
+///
+/// Las locales, siempre: son la biblioteca que la persona armó, tema por tema.
+/// Las remotas, sólo si alguien lo habilitó a propósito —una biblioteca Subsonic
+/// recién conectada no empieza a escribir en el perfil de Last.fm sin que lo
+/// pidan—. Era lo que faltaba: las remotas entran al mismo snapshot de
+/// reproducción que las locales, y hasta acá el suscriptor no las distinguía.
+///
+/// Se decide en el **momento de mandar**, en el hilo que habla con la API, no al
+/// encolar: una escucha remota ya encolada no debe salir si entre medio alguien
+/// apagó el ajuste. La fuente viaja con el mensaje (`es_remota`), y el `Escucha`
+/// no la lleva porque no distingue por título ni artista.
+///
+/// `remotas_habilitadas` es perezoso a propósito: para una escucha local no se
+/// lo consulta, así que lo de siempre no toca la base por esto.
+pub fn fuente_publicable(es_remota: bool, remotas_habilitadas: impl FnOnce() -> bool) -> bool {
+    !es_remota || remotas_habilitadas()
 }
 
 /// La firma que Last.fm pide en cada llamada.
@@ -260,6 +300,42 @@ fn guardar_sesion(sesion: Option<&Sesion>) -> Result<(), String> {
     transaccion
         .commit()
         .map_err(|error| format!("No se pudo guardar la sesión de Last.fm: {error}"))
+}
+
+/// Si está habilitado publicar las escuchas de fuentes remotas.
+///
+/// Apagado salvo que la fila exista y esté encendida: es el lado seguro.
+/// Conectar una biblioteca remota no debería empezar a scrobblear sin un pedido
+/// explícito, y un problema para leer la base tampoco debería encenderlo solo.
+fn scrobble_remoto_habilitado() -> bool {
+    let Ok(db_path) = crate::db::get_database_path() else {
+        return false;
+    };
+    let Ok(conn) = crate::db::open_database(&db_path) else {
+        return false;
+    };
+
+    scrobble_remoto_de(crate::db::get_setting(&conn, CLAVE_SCROBBLE_REMOTO).as_deref())
+}
+
+/// La lectura del valor guardado, sin tocar la base, para poder probarla.
+///
+/// Sólo `"1"` enciende: cualquier otra cosa —ausente, vacío, `"0"`, basura—
+/// deja el scrobbling remoto apagado, que es el lado seguro.
+pub fn scrobble_remoto_de(valor: Option<&str>) -> bool {
+    matches!(valor.map(str::trim), Some("1"))
+}
+
+/// Enciende o apaga el scrobbling de las fuentes remotas.
+pub fn set_scrobble_remoto(habilitado: bool) -> Result<(), String> {
+    let db_path = crate::db::get_database_path()?;
+    let conn = crate::db::open_database(&db_path)?;
+
+    crate::db::set_setting(
+        &conn,
+        CLAVE_SCROBBLE_REMOTO,
+        if habilitado { "1" } else { "0" },
+    )
 }
 
 /// El que habla con la API.
@@ -446,8 +522,18 @@ pub fn momento_de_la_cursada(
 }
 
 enum Mensaje {
-    Suena(Box<Escucha>),
-    Scrobble(Box<Escucha>),
+    // `es_remota` viaja con la escucha para poder re-chequear el ajuste al
+    // mandar: algo encolado cuando las remotas estaban habilitadas no debe salir
+    // si entre medio se apagó. El `Escucha` no lo lleva porque es metadata de la
+    // pista, no de su origen.
+    Suena {
+        escucha: Box<Escucha>,
+        es_remota: bool,
+    },
+    Scrobble {
+        escucha: Box<Escucha>,
+        es_remota: bool,
+    },
     Sesion(Option<Sesion>),
 }
 
@@ -500,17 +586,24 @@ fn atender(claves: Claves, recepcion: &Receiver<Mensaje>) {
             // la aplicación abierta, así que leerla sólo al arrancar dejaría el
             // scrobbling apagado hasta el próximo inicio.
             Mensaje::Sesion(nueva) => sesion = nueva,
-            Mensaje::Suena(escucha) => {
-                if let Some(sesion) = &sesion {
-                    if let Err(error) = cliente.ahora_suena(&escucha, sesion) {
-                        eprintln!("[lastfm] no se pudo avisar qué está sonando: {error}");
+            // El corte por fuente se aplica acá, al mandar, no al encolar: así una
+            // escucha remota encolada no sale si entre medio se apagó el ajuste.
+            // Para una local el ajuste ni se consulta.
+            Mensaje::Suena { escucha, es_remota } => {
+                if fuente_publicable(es_remota, scrobble_remoto_habilitado) {
+                    if let Some(sesion) = &sesion {
+                        if let Err(error) = cliente.ahora_suena(&escucha, sesion) {
+                            eprintln!("[lastfm] no se pudo avisar qué está sonando: {error}");
+                        }
                     }
                 }
             }
-            Mensaje::Scrobble(escucha) => {
-                if let Some(sesion) = &sesion {
-                    if let Err(error) = cliente.scrobble(&escucha, sesion) {
-                        eprintln!("[lastfm] no se pudo mandar la escucha: {error}");
+            Mensaje::Scrobble { escucha, es_remota } => {
+                if fuente_publicable(es_remota, scrobble_remoto_habilitado) {
+                    if let Some(sesion) = &sesion {
+                        if let Err(error) = cliente.scrobble(&escucha, sesion) {
+                            eprintln!("[lastfm] no se pudo mandar la escucha: {error}");
+                        }
                     }
                 }
             }
@@ -551,6 +644,15 @@ pub fn contar(
         return;
     };
 
+    // De qué fuente viene lo que suena. El `path` del «suena ahora» es el
+    // `public_id` remoto (`subsonic:…`) o la ruta del archivo local. Cortamos por
+    // fuente en las DOS puntas: acá al encolar —con el ajuste apagado no encolamos
+    // escuchas remotas, así prenderlo después no libera reproducción anterior al
+    // consentimiento— y en `atender` al mandar —así apagarlo frena lo ya encolado—.
+    // El momento de arranque (`COMENZO_EN`) se guarda antes del corte, para que se
+    // siga llevando aunque la escucha remota no salga.
+    let es_remota = es_fuente_remota(&sonando.path);
+
     let ahora = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|desde| desde.as_secs() as i64)
@@ -571,6 +673,13 @@ pub fn contar(
         momento
     };
 
+    // Corte por fuente al encolar (ver la nota de arriba). El `COMENZO_EN` ya quedó
+    // guardado; sólo frenamos que esto entre a la cola. `atender` vuelve a chequear
+    // al mandar. Se evalúa sólo en eventos (empezó / anotada), no en cada cursada.
+    if !fuente_publicable(es_remota, scrobble_remoto_habilitado) {
+        return;
+    }
+
     let Some(escucha) = escucha_publicable(
         &sonando.artist,
         &sonando.title,
@@ -582,11 +691,17 @@ pub fn contar(
     };
 
     if novedades.empezo {
-        enviar(Mensaje::Suena(Box::new(escucha.clone())));
+        enviar(Mensaje::Suena {
+            escucha: Box::new(escucha.clone()),
+            es_remota,
+        });
     }
 
     if novedades.anotada {
-        enviar(Mensaje::Scrobble(Box::new(escucha)));
+        enviar(Mensaje::Scrobble {
+            escucha: Box::new(escucha),
+            es_remota,
+        });
     }
 }
 
@@ -595,6 +710,7 @@ pub fn estado() -> Estado {
     Estado {
         configurado: enlace().is_some(),
         usuario: sesion_guardada().map(|sesion| sesion.usuario),
+        scrobble_remoto: scrobble_remoto_habilitado(),
     }
 }
 
@@ -669,6 +785,70 @@ mod pruebas {
             duracion_segundos: 231,
             momento: 1_700_000_000,
         }
+    }
+
+    /// Escenario 1: una remota (Subsonic) no se publica con el ajuste por
+    /// omisión, que es apagado.
+    #[test]
+    fn una_pista_remota_no_se_publica_con_el_ajuste_apagado() {
+        assert!(es_fuente_remota("subsonic:1:42"));
+        assert!(!fuente_publicable(true, || false));
+    }
+
+    /// Escenario 3: el ajuste encendido habilita las remotas.
+    #[test]
+    fn una_pista_remota_se_publica_si_se_habilito() {
+        assert!(fuente_publicable(true, || true));
+    }
+
+    /// Escenario 2: las locales siempre, y sin consultar el ajuste: el camino
+    /// común no toca la base.
+    #[test]
+    fn una_pista_local_se_publica_sin_consultar_el_ajuste() {
+        let consultas = std::cell::Cell::new(0);
+        let consulta = || {
+            consultas.set(consultas.get() + 1);
+            false
+        };
+        assert!(fuente_publicable(false, consulta));
+        assert_eq!(consultas.get(), 0);
+        assert!(fuente_publicable(false, || {
+            panic!("una local no debe consultar el ajuste")
+        }));
+    }
+
+    /// El ajuste se lee al mandar, no al encolar: la misma escucha remota
+    /// (clasificada una sola vez) sale o no según lo que valga el ajuste en el
+    /// momento de preguntar.
+    #[test]
+    fn la_remota_ya_clasificada_sigue_el_ajuste_del_momento_de_mandar() {
+        let es_remota = es_fuente_remota("subsonic:1:42");
+        let ajuste = std::cell::Cell::new(true);
+
+        assert!(fuente_publicable(es_remota, || ajuste.get()));
+        ajuste.set(false);
+        assert!(!fuente_publicable(es_remota, || ajuste.get()));
+    }
+
+    #[test]
+    fn solo_las_rutas_subsonic_son_fuente_remota() {
+        assert!(es_fuente_remota("subsonic:1:42"));
+        assert!(es_fuente_remota("subsonic:casa:abc"));
+        assert!(!es_fuente_remota("/home/pato/Musica/tema.mp3"));
+        assert!(!es_fuente_remota("radio:rock"));
+        assert!(!es_fuente_remota(""));
+        assert!(!es_fuente_remota("/musica/subsonic:1:42"));
+    }
+
+    #[test]
+    fn el_ajuste_remoto_solo_se_enciende_con_uno() {
+        assert!(scrobble_remoto_de(Some("1")));
+        assert!(scrobble_remoto_de(Some(" 1 ")));
+        assert!(!scrobble_remoto_de(None));
+        assert!(!scrobble_remoto_de(Some("")));
+        assert!(!scrobble_remoto_de(Some("0")));
+        assert!(!scrobble_remoto_de(Some("true")));
+        assert!(!scrobble_remoto_de(Some("x")));
     }
 
     /// El byte 0 tiene que salir «00» y no «0»: una firma a la que le falta un

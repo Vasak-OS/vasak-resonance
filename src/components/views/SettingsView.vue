@@ -17,6 +17,7 @@ import {
 	finishLastfmAuthorization,
 	getLastfmStatus,
 	type LastfmStatus,
+	setLastfmScrobbleRemote,
 	startLastfmAuthorization,
 	unlinkLastfm,
 } from '@/services/lastfm.service';
@@ -33,7 +34,7 @@ import { lastfmStep } from '@/tools/lastfm';
 const { t } = useI18n();
 const settings = useSettingsStore();
 
-const lastfm = ref<LastfmStatus>({ configured: false, user: null });
+const lastfm = ref<LastfmStatus>({ configured: false, user: null, scrobbleRemote: false });
 const pendingToken = ref<string | null>(null);
 const lastfmError = ref<string | null>(null);
 
@@ -203,6 +204,34 @@ async function onUnlink() {
 	}
 }
 
+/**
+ * Prende o apaga el scrobbling de un servidor de música.
+ *
+ * Comparte `lastfmBusy` con el resto de las acciones de Last.fm: sin eso, dos
+ * cambios seguidos son dos pedidos y la respuesta que vuelve segunda pisa a la
+ * primera —o restaura los controles de la cuenta después de que desvincular ya
+ * salió bien—. Si la escritura falla, revertimos sólo la casilla a donde estaba
+ * (el `v-model` la sigue) sin tocar el resto del estado: no recargamos todo
+ * porque, si esa segunda lectura también fallara, devolvería `OFF` y escondería
+ * la cuenta vinculada junto con el error.
+ */
+async function onToggleScrobbleRemote(enabled: boolean) {
+	if (lastfmBusy.value) {
+		return;
+	}
+
+	lastfmBusy.value = true;
+	lastfmError.value = null;
+	try {
+		lastfm.value = await setLastfmScrobbleRemote(enabled);
+	} catch (error) {
+		lastfmError.value = String(error);
+		lastfm.value = { ...lastfm.value, scrobbleRemote: !enabled };
+	} finally {
+		lastfmBusy.value = false;
+	}
+}
+
 const secondsLabel = computed(() =>
 	t(settings.crossfadeSeconds === 1 ? 'settings.secondsOne' : 'settings.secondsOther').replace(
 		'{0}',
@@ -273,16 +302,40 @@ const onSeconds = (seconds: number) => {
 		     peor que no tenerla. Igual que la presencia en Discord. -->
 		<section v-if="step !== 'hidden'" :aria-label="t('settings.lastfmGroup')">
 		<ConfigSection :title="t('settings.lastfmGroup')" :description="t('settings.lastfmHint')" as="h2" class="gap-3">
-			<div v-if="step === 'linked'" class="flex min-w-0 flex-wrap items-center justify-between gap-4">
-				<span class="min-w-0 break-words text-sm text-tx-main">{{ linkedAs }}</span>
-				<ActionButton
-					:label="t('settings.lastfmUnlink')"
-					variant="secondary"
-					size="sm"
-					:disabled="lastfmBusy"
-					@click="onUnlink"
-				/>
-			</div>
+			<template v-if="step === 'linked'">
+				<div class="flex min-w-0 flex-wrap items-center justify-between gap-4">
+					<span class="min-w-0 break-words text-sm text-tx-main">{{ linkedAs }}</span>
+					<ActionButton
+						:label="t('settings.lastfmUnlink')"
+						variant="secondary"
+						size="sm"
+						:disabled="lastfmBusy"
+						@click="onUnlink"
+					/>
+				</div>
+
+				<!-- Las escuchas locales se publican siempre; esto decide sólo las
+				     de un servidor de música, que vienen apagadas. -->
+				<SettingRow
+					:label="t('settings.lastfmScrobbleRemote')"
+					:description="t('settings.lastfmScrobbleRemoteHint')"
+					control-id="lastfm-scrobble-remote"
+				>
+					<!-- `v-model`, no sólo `:model-value`: la casilla de vue-libvasak
+					     mueve su modelo interno al tocarla, y sin un oyente de
+					     `update:modelValue` recargar el valor sin cambios tras un
+					     error no la vuelve a su lugar. Con `v-model` la recarga del
+					     estado sí la restaura. -->
+					<Checkbox
+						id="lastfm-scrobble-remote"
+						v-model="lastfm.scrobbleRemote"
+						:label="t('settings.lastfmScrobbleRemote')"
+						hide-label
+						:disabled="lastfmBusy"
+						@change="onToggleScrobbleRemote"
+					/>
+				</SettingRow>
+			</template>
 
 			<div v-else-if="step === 'authorizing'" class="grid gap-2">
 				<p class="text-sm text-tx-main">{{ t('settings.lastfmAuthorizing') }}</p>

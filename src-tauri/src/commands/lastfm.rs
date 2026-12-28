@@ -17,6 +17,7 @@ pub async fn lastfm_status() -> Estado {
     en_otro_hilo(lastfm::estado).await.unwrap_or(Estado {
         configurado: false,
         usuario: None,
+        scrobble_remoto: false,
     })
 }
 
@@ -44,6 +45,16 @@ pub async fn lastfm_finish_authorization(token: String) -> Result<Estado, String
 #[tauri::command]
 pub async fn lastfm_disconnect() -> Result<Estado, String> {
     en_otro_hilo(lastfm::desvincular).await?
+}
+
+/// Enciende o apaga el scrobbling de las fuentes remotas (un servidor Subsonic).
+///
+/// Apagado por omisión: conectar una biblioteca remota no empieza a publicar en
+/// el perfil de Last.fm sin que lo pidan. Devuelve el estado ya actualizado, que
+/// es lo que la ventana vuelve a dibujar.
+#[tauri::command]
+pub async fn lastfm_set_scrobble_remote(enabled: bool) -> Result<Estado, String> {
+    en_otro_hilo(move || lastfm::set_scrobble_remoto(enabled).map(|_| lastfm::estado())).await?
 }
 
 /// Corre algo que bloquea, fuera del hilo de la interfaz.

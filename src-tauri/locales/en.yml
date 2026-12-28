@@ -184,6 +184,8 @@ settings:
   lastfmCancel: Cancel
   lastfmLinkedAs: "Linked as {0}"
   lastfmUnlink: Unlink
+  lastfmScrobbleRemote: Scrobble music server tracks
+  lastfmScrobbleRemoteHint: "Off by default. Your own library always scrobbles; turn this on to also send what you play from a connected Subsonic or Navidrome server."
   lastfmError: "The account could not be linked: {0}"
   serverGroup: Music server
   serverHint: Connect your own Subsonic or Navidrome server to listen to its library. The password is stored in the system keyring.
