@@ -3,9 +3,9 @@ import { mount } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import SettingsView from '@/components/views/SettingsView.vue';
-import { getLastfmStatus } from '../src/services/lastfm.service';
+import { getLastfmStatus, setLastfmScrobbleRemote } from '../src/services/lastfm.service';
 import { lastfmStep } from '../src/tools/lastfm';
-import { arreglar, contestar, invocaciones, romper } from './dobles';
+import { argumentos, arreglar, contestar, invocaciones, romper } from './dobles';
 
 /**
  * Lo de Last.fm está apagado salvo que alguien lo encienda, y «apagado» tiene
@@ -15,20 +15,28 @@ import { arreglar, contestar, invocaciones, romper } from './dobles';
 
 describe('en qué punto está la vinculación con Last.fm', () => {
 	test('sin clave de API la sección no se dibuja', () => {
-		expect(lastfmStep({ configured: false, user: null }, null)).toBe('hidden');
+		expect(lastfmStep({ configured: false, user: null, scrobbleRemote: false }, null)).toBe(
+			'hidden'
+		);
 	});
 
 	/** Ni siquiera con una sesión colgada de antes: sin clave no se puede firmar. */
 	test('sin clave no se dibuja aunque haya usuario', () => {
-		expect(lastfmStep({ configured: false, user: 'alguien' }, 'tok')).toBe('hidden');
+		expect(lastfmStep({ configured: false, user: 'alguien', scrobbleRemote: false }, 'tok')).toBe(
+			'hidden'
+		);
 	});
 
 	test('con clave y sin autorizar, ofrece vincular', () => {
-		expect(lastfmStep({ configured: true, user: null }, null)).toBe('unlinked');
+		expect(lastfmStep({ configured: true, user: null, scrobbleRemote: false }, null)).toBe(
+			'unlinked'
+		);
 	});
 
 	test('con un token a medio usar, espera la confirmación', () => {
-		expect(lastfmStep({ configured: true, user: null }, 'tok')).toBe('authorizing');
+		expect(lastfmStep({ configured: true, user: null, scrobbleRemote: false }, 'tok')).toBe(
+			'authorizing'
+		);
 	});
 
 	/**
@@ -37,7 +45,9 @@ describe('en qué punto está la vinculación con Last.fm', () => {
 	 * usarlo.
 	 */
 	test('vinculado gana sobre el token que quedó dando vueltas', () => {
-		expect(lastfmStep({ configured: true, user: 'alguien' }, 'tok')).toBe('linked');
+		expect(lastfmStep({ configured: true, user: 'alguien', scrobbleRemote: false }, 'tok')).toBe(
+			'linked'
+		);
 	});
 });
 
@@ -52,14 +62,74 @@ describe('leer el estado', () => {
 		// habla de `configured` y `user`, y la traducción vive en el servicio.
 		contestar('lastfm_status', { configurado: true, usuario: 'alguien' });
 
-		expect(await getLastfmStatus()).toEqual({ configured: true, user: 'alguien' });
+		expect(await getLastfmStatus()).toEqual({
+			configured: true,
+			user: 'alguien',
+			scrobbleRemote: false,
+		});
 		expect(invocaciones).toContain('lastfm_status');
 	});
 
 	test('si el backend falla, queda apagado y no revienta', async () => {
 		romper('lastfm_status');
 
-		expect(await getLastfmStatus()).toEqual({ configured: false, user: null });
+		expect(await getLastfmStatus()).toEqual({
+			configured: false,
+			user: null,
+			scrobbleRemote: false,
+		});
+	});
+});
+
+describe('scrobbling de fuentes remotas', () => {
+	beforeEach(() => {
+		invocaciones.length = 0;
+		argumentos.length = 0;
+		arreglar('lastfm_status');
+		arreglar('lastfm_set_scrobble_remote');
+	});
+
+	test('el ajuste encendido llega como scrobbleRemote', async () => {
+		contestar('lastfm_status', { configurado: true, usuario: 'alguien', scrobble_remoto: true });
+
+		expect((await getLastfmStatus()).scrobbleRemote).toBe(true);
+	});
+
+	test('si el backend no dice nada del ajuste, queda apagado', async () => {
+		contestar('lastfm_status', { configurado: true, usuario: 'alguien' });
+
+		expect((await getLastfmStatus()).scrobbleRemote).toBe(false);
+	});
+
+	test('habilitar las remotas pide el comando con enabled y devuelve el estado', async () => {
+		contestar('lastfm_set_scrobble_remote', {
+			configurado: true,
+			usuario: 'alguien',
+			scrobble_remoto: true,
+		});
+
+		const status = await setLastfmScrobbleRemote(true);
+
+		expect(invocaciones).toContain('lastfm_set_scrobble_remote');
+		expect(argumentos[invocaciones.indexOf('lastfm_set_scrobble_remote')]).toEqual({
+			enabled: true,
+		});
+		expect(status).toEqual({ configured: true, user: 'alguien', scrobbleRemote: true });
+	});
+
+	test('apagar las remotas manda enabled en falso', async () => {
+		contestar('lastfm_set_scrobble_remote', {
+			configurado: true,
+			usuario: 'alguien',
+			scrobble_remoto: false,
+		});
+
+		const status = await setLastfmScrobbleRemote(false);
+
+		expect(argumentos[invocaciones.indexOf('lastfm_set_scrobble_remote')]).toEqual({
+			enabled: false,
+		});
+		expect(status.scrobbleRemote).toBe(false);
 	});
 });
 

@@ -749,6 +749,57 @@ mod pruebas {
         }
     }
 
+    /// Escenario 1: una remota (Subsonic) no se publica con el ajuste por
+    /// omisión, que es apagado.
+    #[test]
+    fn una_pista_remota_no_se_publica_con_el_ajuste_apagado() {
+        assert!(es_fuente_remota("subsonic:1:42"));
+        assert!(!fuente_publicable("subsonic:1:42", || false));
+    }
+
+    /// Escenario 3: el ajuste encendido habilita las remotas.
+    #[test]
+    fn una_pista_remota_se_publica_si_se_habilito() {
+        assert!(fuente_publicable("subsonic:1:42", || true));
+    }
+
+    /// Escenario 2: las locales siempre, y sin consultar el ajuste: el camino
+    /// común no toca la base.
+    #[test]
+    fn una_pista_local_se_publica_sin_consultar_el_ajuste() {
+        let consultas = std::cell::Cell::new(0);
+        let consulta = || {
+            consultas.set(consultas.get() + 1);
+            false
+        };
+        assert!(fuente_publicable("/home/pato/Musica/tema.mp3", consulta));
+        assert_eq!(consultas.get(), 0);
+        assert!(fuente_publicable("/home/pato/Musica/tema.mp3", || {
+            panic!("una local no debe consultar el ajuste")
+        }));
+    }
+
+    #[test]
+    fn solo_las_rutas_subsonic_son_fuente_remota() {
+        assert!(es_fuente_remota("subsonic:1:42"));
+        assert!(es_fuente_remota("subsonic:casa:abc"));
+        assert!(!es_fuente_remota("/home/pato/Musica/tema.mp3"));
+        assert!(!es_fuente_remota("radio:rock"));
+        assert!(!es_fuente_remota(""));
+        assert!(!es_fuente_remota("/musica/subsonic:1:42"));
+    }
+
+    #[test]
+    fn el_ajuste_remoto_solo_se_enciende_con_uno() {
+        assert!(scrobble_remoto_de(Some("1")));
+        assert!(scrobble_remoto_de(Some(" 1 ")));
+        assert!(!scrobble_remoto_de(None));
+        assert!(!scrobble_remoto_de(Some("")));
+        assert!(!scrobble_remoto_de(Some("0")));
+        assert!(!scrobble_remoto_de(Some("true")));
+        assert!(!scrobble_remoto_de(Some("x")));
+    }
+
     /// El byte 0 tiene que salir «00» y no «0»: una firma a la que le falta un
     /// carácter la rechaza Last.fm entera, y pasa una vez de cada dieciséis.
     #[test]
