@@ -892,7 +892,7 @@ export const usePlayerStore = defineStore('player', () => {
 		});
 
 		unlistenTrackInterrupted = await listen<string | null>('audio-track-interrupted', (event) => {
-			void handleTrackInterrupted(event.payload);
+			handleTrackInterrupted(event.payload);
 		});
 
 		unlistenCrossfade = await listen<NowPlayingMetadata | null>(
