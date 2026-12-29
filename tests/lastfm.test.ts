@@ -313,6 +313,86 @@ describe('la sección de ajustes', () => {
 	});
 
 	/**
+	 * El consentimiento de scrobbling remoto sigue a la conexión (#119): al
+	 * desconectar el servidor el backend lo apaga, y la casilla —que sigue
+	 * visible mientras la cuenta de Last.fm esté vinculada— tiene que mostrarlo
+	 * en vez de quedarse en un «encendido» viejo.
+	 */
+	test('desconectar el servidor apaga la casilla y conserva la cuenta, sin releer Last.fm', async () => {
+		contestar('subsonic_status', { configured: true, url: 'http://nas', username: 'ana' });
+		const view = await withStatus({ configurado: true, usuario: 'pato', scrobble_remoto: true });
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(true);
+
+		contestar('subsonic_disconnect', { configured: false, url: '', username: '' });
+		// Si el manejador releyera el estado y esa lectura fallara, devolvería OFF
+		// y la sección entera —la cuenta vinculada— desaparecería.
+		romper('lastfm_status');
+		invocaciones.length = 0;
+
+		const boton = view
+			.findAll('button')
+			.find((candidato) => candidato.text().includes('settings.serverDisconnect'));
+		expect(boton, 'el botón de desconectar tiene que estar').toBeDefined();
+		await boton?.trigger('click');
+		await new Promise((done) => setTimeout(done, 30));
+		await nextTick();
+
+		expect(invocaciones).toContain('subsonic_disconnect');
+		expect(invocaciones).not.toContain('lastfm_status');
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(false);
+		// La cuenta de Last.fm no se tocó: sólo se apagó el permiso.
+		expect(view.text()).toContain('settings.lastfmLinkedAs');
+		arreglar('lastfm_status');
+		contestar('subsonic_status', undefined);
+	});
+
+	test('conectar un servidor apaga la casilla y conserva la cuenta, sin releer Last.fm', async () => {
+		contestar('subsonic_status', { configured: false, url: '', username: '' });
+		const view = await withStatus({ configurado: true, usuario: 'pato', scrobble_remoto: true });
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(true);
+
+		contestar('subsonic_connect', { type: 'navidrome', serverVersion: '0.50' });
+		contestar('subsonic_status', { configured: true, url: 'http://nas', username: 'ana' });
+		romper('lastfm_status');
+		invocaciones.length = 0;
+
+		await view.find('input[type="url"]').setValue('http://nas');
+		await view.find('input[autocomplete="username"]').setValue('ana');
+		await view.find('input[autocomplete="current-password"]').setValue('secreto');
+		const boton = view
+			.findAll('button')
+			.find((candidato) => candidato.text().includes('settings.serverConnect'));
+		expect(boton, 'el botón de conectar tiene que estar').toBeDefined();
+		await boton?.trigger('click');
+		await new Promise((done) => setTimeout(done, 30));
+		await nextTick();
+
+		expect(invocaciones).toContain('subsonic_connect');
+		expect(invocaciones).not.toContain('lastfm_status');
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(false);
+		expect(view.text()).toContain('settings.lastfmLinkedAs');
+		arreglar('lastfm_status');
+		contestar('subsonic_status', undefined);
+	});
+
+	test('tocar la casilla sin desconectar nada no pide más que el cambio', async () => {
+		const view = await withStatus({ configurado: true, usuario: 'pato', scrobble_remoto: true });
+		invocaciones.length = 0;
+		contestar('lastfm_set_scrobble_remote', {
+			configurado: true,
+			usuario: 'pato',
+			scrobble_remoto: false,
+		});
+
+		await casilla(view).setValue(false);
+		await new Promise((done) => setTimeout(done, 10));
+
+		expect(invocaciones).toContain('lastfm_set_scrobble_remote');
+		expect(invocaciones).not.toContain('subsonic_disconnect');
+		expect(invocaciones).not.toContain('lastfm_status');
+	});
+
+	/**
 	 * El nombre entra por `.replace('{0}', …)` y no por `t()`, que en este
 	 * taller no interpola. En las pruebas `t()` devuelve la clave, así que el
 	 * relleno se comprueba sobre el texto de verdad.
