@@ -48,7 +48,11 @@ const CLAVE_DE_SESION: &str = "lastfm_session_key";
 const CLAVE_DE_USUARIO: &str = "lastfm_username";
 
 /// Si las escuchas de fuentes remotas también se publican, en la misma tabla.
-const CLAVE_SCROBBLE_REMOTO: &str = "lastfm_scrobble_remote";
+///
+/// `pub(crate)` porque el consentimiento sigue a la conexión: al olvidar el
+/// servidor (`subsonic_store`) hay que apagarlo también, en la misma transacción
+/// que vacía la configuración (#119).
+pub(crate) const CLAVE_SCROBBLE_REMOTO: &str = "lastfm_scrobble_remote";
 
 /// El prefijo de una ruta de reproducción remota.
 ///
@@ -273,29 +277,51 @@ fn sesion_guardada() -> Option<Sesion> {
     })
 }
 
-/// Las dos filas o ninguna.
+/// Los ajustes que deja una (des)vinculación de Last.fm.
+///
+/// Al vincular (`Some`) se escriben la clave de sesión y el usuario. Al
+/// desvincular (`None`) se vacían las dos —y no se borra la fila: `get_setting`
+/// no distingue una ausente de una vacía, y una cadena vacía no vincula nada— y,
+/// **además**, se apaga el consentimiento de scrobbling remoto: estaba atado a la
+/// cuenta vinculada, y vincular otra no debe heredarlo. El permiso sigue a la
+/// conexión, y desvincular lo vuelve al default seguro de #110 (#119).
+///
+/// Se arma como lista para poder probar la regla sin una base; `guardar_sesion`
+/// la aplica en una sola transacción.
+fn ajustes_de_sesion(sesion: Option<&Sesion>) -> Vec<(&'static str, String)> {
+    match sesion {
+        Some(sesion) => vec![
+            (CLAVE_DE_SESION, sesion.clave.clone()),
+            (CLAVE_DE_USUARIO, sesion.usuario.clone()),
+        ],
+        None => vec![
+            (CLAVE_DE_SESION, String::new()),
+            (CLAVE_DE_USUARIO, String::new()),
+            (CLAVE_SCROBBLE_REMOTO, "0".to_string()),
+        ],
+    }
+}
+
+/// Las filas de la sesión —y, al desvincular, el consentimiento remoto— juntas o
+/// ninguna.
 ///
 /// En una transacción porque son una sola cosa: con la clave escrita y el
 /// nombre no, queda una sesión a medias en la base. Leerla no rompe —hace falta
 /// que las dos tengan algo—, pero al desvincular dejaría la clave de sesión
 /// borrada y el nombre de usuario puesto, que es basura que nadie va a limpiar.
+/// El apagado del scrobbling remoto al desvincular (ver [`ajustes_de_sesion`]) va
+/// en la misma transacción para que el permiso nunca sobreviva a la cuenta.
 fn guardar_sesion(sesion: Option<&Sesion>) -> Result<(), String> {
     let db_path = crate::db::get_database_path()?;
     let mut conn = crate::db::open_database(&db_path)?;
-
-    let (clave, usuario) = match sesion {
-        Some(sesion) => (sesion.clave.as_str(), sesion.usuario.as_str()),
-        // Desvincular es dejarlas vacías y no borrar la fila: `get_setting` no
-        // distingue una de otra, y una cadena vacía no vincula nada.
-        None => ("", ""),
-    };
 
     let transaccion = conn
         .transaction()
         .map_err(|error| format!("No se pudo abrir la transacción: {error}"))?;
 
-    crate::db::set_setting(&transaccion, CLAVE_DE_SESION, clave)?;
-    crate::db::set_setting(&transaccion, CLAVE_DE_USUARIO, usuario)?;
+    for (clave, valor) in ajustes_de_sesion(sesion) {
+        crate::db::set_setting(&transaccion, clave, &valor)?;
+    }
 
     transaccion
         .commit()
@@ -785,6 +811,27 @@ mod pruebas {
             duracion_segundos: 231,
             momento: 1_700_000_000,
         }
+    }
+
+    /// #119: el consentimiento sigue a la conexión; desvincular lo apaga.
+    #[test]
+    fn desvincular_apaga_el_scrobbling_remoto_y_vacia_la_sesion() {
+        let ajustes = ajustes_de_sesion(None);
+        assert!(ajustes.contains(&(CLAVE_SCROBBLE_REMOTO, "0".to_string())));
+        assert!(ajustes.contains(&(CLAVE_DE_SESION, String::new())));
+        assert!(ajustes.contains(&(CLAVE_DE_USUARIO, String::new())));
+    }
+
+    /// Vincular conserva el consentimiento: no lo escribe, ni encendido ni apagado.
+    #[test]
+    fn vincular_guarda_la_sesion_y_no_toca_el_scrobbling_remoto() {
+        let sesion = sesion();
+        let ajustes = ajustes_de_sesion(Some(&sesion));
+        assert!(ajustes.contains(&(CLAVE_DE_SESION, "sk123".to_string())));
+        assert!(ajustes.contains(&(CLAVE_DE_USUARIO, "alguien".to_string())));
+        assert!(ajustes
+            .iter()
+            .all(|(clave, _)| *clave != CLAVE_SCROBBLE_REMOTO));
     }
 
     /// Escenario 1: una remota (Subsonic) no se publica con el ajuste por

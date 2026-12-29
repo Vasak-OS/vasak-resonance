@@ -136,6 +136,11 @@ async function onServerDisconnect() {
 	try {
 		server.value = await disconnectSubsonic();
 		serverInfo.value = null;
+		// Desconectar el servidor apaga en el backend el consentimiento de
+		// scrobbling remoto (sigue a la conexión, #119); recargamos el estado de
+		// Last.fm para que la casilla —que sigue visible si la cuenta está
+		// vinculada— refleje el apagado en vez de mostrar un «encendido» viejo.
+		await reloadLastfm();
 	} catch (error) {
 		serverError.value = String(error);
 	} finally {
