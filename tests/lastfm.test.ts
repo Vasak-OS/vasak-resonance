@@ -318,14 +318,15 @@ describe('la sección de ajustes', () => {
 	 * visible mientras la cuenta de Last.fm esté vinculada— tiene que mostrarlo
 	 * en vez de quedarse en un «encendido» viejo.
 	 */
-	test('desconectar el servidor recarga Last.fm y la casilla queda apagada', async () => {
+	test('desconectar el servidor apaga la casilla y conserva la cuenta, sin releer Last.fm', async () => {
 		contestar('subsonic_status', { configured: true, url: 'http://nas', username: 'ana' });
 		const view = await withStatus({ configurado: true, usuario: 'pato', scrobble_remoto: true });
 		expect((casilla(view).element as HTMLInputElement).checked).toBe(true);
 
-		// El backend, al desconectar, apaga el ajuste: la próxima lectura lo dice.
-		contestar('subsonic_disconnect', { configured: false, url: null, username: null });
-		contestar('lastfm_status', { configurado: true, usuario: 'pato', scrobble_remoto: false });
+		contestar('subsonic_disconnect', { configured: false, url: '', username: '' });
+		// Si el manejador releyera el estado y esa lectura fallara, devolvería OFF
+		// y la sección entera —la cuenta vinculada— desaparecería.
+		romper('lastfm_status');
 		invocaciones.length = 0;
 
 		const boton = view
@@ -337,10 +338,40 @@ describe('la sección de ajustes', () => {
 		await nextTick();
 
 		expect(invocaciones).toContain('subsonic_disconnect');
-		expect(invocaciones).toContain('lastfm_status');
+		expect(invocaciones).not.toContain('lastfm_status');
 		expect((casilla(view).element as HTMLInputElement).checked).toBe(false);
 		// La cuenta de Last.fm no se tocó: sólo se apagó el permiso.
 		expect(view.text()).toContain('settings.lastfmLinkedAs');
+		arreglar('lastfm_status');
+		contestar('subsonic_status', undefined);
+	});
+
+	test('conectar un servidor apaga la casilla y conserva la cuenta, sin releer Last.fm', async () => {
+		contestar('subsonic_status', { configured: false, url: '', username: '' });
+		const view = await withStatus({ configurado: true, usuario: 'pato', scrobble_remoto: true });
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(true);
+
+		contestar('subsonic_connect', { type: 'navidrome', serverVersion: '0.50' });
+		contestar('subsonic_status', { configured: true, url: 'http://nas', username: 'ana' });
+		romper('lastfm_status');
+		invocaciones.length = 0;
+
+		await view.find('input[type="url"]').setValue('http://nas');
+		await view.find('input[autocomplete="username"]').setValue('ana');
+		await view.find('input[autocomplete="current-password"]').setValue('secreto');
+		const boton = view
+			.findAll('button')
+			.find((candidato) => candidato.text().includes('settings.serverConnect'));
+		expect(boton, 'el botón de conectar tiene que estar').toBeDefined();
+		await boton?.trigger('click');
+		await new Promise((done) => setTimeout(done, 30));
+		await nextTick();
+
+		expect(invocaciones).toContain('subsonic_connect');
+		expect(invocaciones).not.toContain('lastfm_status');
+		expect((casilla(view).element as HTMLInputElement).checked).toBe(false);
+		expect(view.text()).toContain('settings.lastfmLinkedAs');
+		arreglar('lastfm_status');
 		contestar('subsonic_status', undefined);
 	});
 

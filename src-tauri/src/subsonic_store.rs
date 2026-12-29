@@ -158,22 +158,11 @@ fn guardar_conexion(conn: &Connection, password: &str) -> Result<(), String> {
     // contraseña, y sin forma de recuperarla.
     guardar_password(&conn.base_url, password)?;
 
-    // Las dos claves van juntas o no van (una sola transacción): así nunca queda
-    // la dirección nueva con el usuario viejo (o al revés) si la segunda escritura
-    // falla.
-    let escribir = || -> Result<(), String> {
-        db.execute_batch("BEGIN")
-            .map_err(|e| format!("No se pudo abrir la transacción: {e}"))?;
-        let escritura = set_setting(&db, CLAVE_URL, &conn.base_url)
-            .and_then(|()| set_setting(&db, CLAVE_USUARIO, &conn.username));
-        if let Err(e) = escritura {
-            let _ = db.execute_batch("ROLLBACK");
-            return Err(e);
-        }
-        db.execute_batch("COMMIT")
-            .map_err(|e| format!("No se pudo confirmar la configuración: {e}"))
-    };
-    if let Err(e) = escribir() {
+    // La dirección, el usuario y el apagado del consentimiento remoto van juntos o
+    // no van (una sola transacción): así nunca queda la dirección nueva con el
+    // usuario viejo (o al revés), ni el servidor nuevo con el consentimiento viejo,
+    // si una escritura falla.
+    if let Err(e) = escribir_configuracion(&db, &conn.base_url, &conn.username) {
         // Si la escritura falla, se deshace lo que pusimos en el llavero para no
         // dejar un emparejamiento a medias. Con el mismo servidor se restaura la
         // contraseña anterior (así `connected_client` sigue usando la que ya
@@ -257,6 +246,34 @@ fn ajustes_tras_olvidar() -> [(&'static str, &'static str); 3] {
 /// la escritura: si no, un fallo de BEGIN/COMMIT dejaría el servidor «configurado
 /// pero sin contraseña» —que `status` informaría como conectado y
 /// `connected_client` no podría cargar—.
+/// Escribe la configuración del servidor —y apaga el consentimiento de scrobbling
+/// remoto— en una sola transacción.
+///
+/// El reset va con el guardado porque el consentimiento sigue a la conexión:
+/// conectar un servidor —incluso el primero, con el toggle ya prendido sin ningún
+/// servidor— exige un opt-in nuevo *después* de la conexión, así que una
+/// biblioteca recién conectada no hereda un «sí» dado antes de que existiera
+/// (#119). En la misma transacción para que, si el reset falla, se deshaga también
+/// el cambio de servidor. Separada de la E/S del llavero de [`guardar_conexion`]
+/// para poder probarla contra una base de verdad sin un Secret Service.
+fn escribir_configuracion(
+    db: &rusqlite::Connection,
+    base_url: &str,
+    username: &str,
+) -> Result<(), String> {
+    db.execute_batch("BEGIN")
+        .map_err(|e| format!("No se pudo abrir la transacción: {e}"))?;
+    let escritura = set_setting(db, CLAVE_URL, base_url)
+        .and_then(|()| set_setting(db, CLAVE_USUARIO, username))
+        .and_then(|()| set_setting(db, crate::lastfm::CLAVE_SCROBBLE_REMOTO, "0"));
+    if let Err(e) = escritura {
+        let _ = db.execute_batch("ROLLBACK");
+        return Err(e);
+    }
+    db.execute_batch("COMMIT")
+        .map_err(|e| format!("No se pudo confirmar la configuración: {e}"))
+}
+
 fn limpiar_configuracion(db: &rusqlite::Connection) -> Result<(), String> {
     db.execute_batch("BEGIN")
         .map_err(|e| format!("No se pudo abrir la transacción: {e}"))?;
@@ -443,6 +460,27 @@ mod pruebas {
         assert!(ajustes.contains(&(crate::lastfm::CLAVE_SCROBBLE_REMOTO, "0")));
         assert!(ajustes.contains(&(CLAVE_URL, "")));
         assert!(ajustes.contains(&(CLAVE_USUARIO, "")));
+    }
+
+    /// #119: conectar un servidor también apaga el consentimiento remoto, aunque
+    /// nunca se haya desconectado el anterior (o sea el mismo servidor).
+    #[test]
+    fn conectar_un_servidor_guarda_la_configuracion_y_apaga_el_scrobbling_remoto() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = open_database(&dir.path().join("resonance.db")).expect("open");
+        set_setting(&db, crate::lastfm::CLAVE_SCROBBLE_REMOTO, "1").unwrap();
+
+        escribir_configuracion(&db, "http://servidor.test", "usuario").expect("escribir");
+
+        assert_eq!(
+            get_setting(&db, CLAVE_URL).as_deref(),
+            Some("http://servidor.test")
+        );
+        assert_eq!(get_setting(&db, CLAVE_USUARIO).as_deref(), Some("usuario"));
+        assert_eq!(
+            get_setting(&db, crate::lastfm::CLAVE_SCROBBLE_REMOTO).as_deref(),
+            Some("0")
+        );
     }
 
     #[test]

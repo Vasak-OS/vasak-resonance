@@ -117,6 +117,11 @@ async function onServerConnect() {
 			serverPassword.value
 		);
 		await reloadServer();
+		// Conectar un servidor apaga en el backend el consentimiento de scrobbling
+		// remoto: hay que volver a prenderlo después de conectar (#119). Lo
+		// reflejamos en la casilla preservando la cuenta vinculada, sin recargar
+		// todo el estado de Last.fm.
+		lastfm.value = { ...lastfm.value, scrobbleRemote: false };
 	} catch (error) {
 		serverInfo.value = null;
 		serverError.value = String(error);
@@ -137,10 +142,11 @@ async function onServerDisconnect() {
 		server.value = await disconnectSubsonic();
 		serverInfo.value = null;
 		// Desconectar el servidor apaga en el backend el consentimiento de
-		// scrobbling remoto (sigue a la conexión, #119); recargamos el estado de
-		// Last.fm para que la casilla —que sigue visible si la cuenta está
-		// vinculada— refleje el apagado en vez de mostrar un «encendido» viejo.
-		await reloadLastfm();
+		// scrobbling remoto (sigue a la conexión, #119). Lo reflejamos localmente
+		// —preservando la cuenta vinculada— en vez de recargar todo el estado de
+		// Last.fm: si esa lectura fallara devolvería OFF y escondería la cuenta
+		// junto con el error, aunque desconectar Subsonic no desvincula Last.fm.
+		lastfm.value = { ...lastfm.value, scrobbleRemote: false };
 	} catch (error) {
 		serverError.value = String(error);
 	} finally {
